@@ -1176,6 +1176,8 @@ export interface SessionSummary {
   plan?: PlanProgress | null
   // When its running turn started; null between turns; absent from older hosts
   turnStartedAt?: number | null
+  // The latest real stream or tool activity during an active run; null when idle or unknown.
+  lastActivityAt?: number | null
   // The tool its running turn calls now; null while none runs; absent from older hosts
   activity?: SessionActivity | null
   // What its running turn does now, as the thread's nine dots act it out; null between turns;

@@ -13,6 +13,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui
 import { summaryParts } from '@renderer/features/board/board-model'
 import { useBoardActivity, useBoardNews } from '@renderer/features/board/use-board-activity'
 import { usePane } from '@renderer/features/split/pane-context'
+import { useSubagentCounts } from '@renderer/features/subagents/use-subagent-counts'
 import {
   DeleteSessionDialog,
   SessionMenuHeader,
@@ -107,7 +108,7 @@ export function HeaderTools({
 
 /** 顶栏快捷按钮定义，对应侧边面板中的常用标签。 */
 interface Tool {
-  id: 'board' | 'files'
+  id: 'board' | 'subagents' | 'files'
   /** 悬停提示文案，必要时附带运行与待处理摘要。 */
   label: string
   icon: IconSvgElement
@@ -146,7 +147,7 @@ function useToolSlots(ref: RefObject<HTMLElement | null>, fixedSlots: number): n
   return slots
 }
 
-/** 顶栏快捷按钮列表：依次为看板和文件。 */
+/** Quick access to the board, live sub-agents and files. */
 function useBarTools({
   panel,
   sessionId,
@@ -168,6 +169,7 @@ function useBarTools({
   const floatingBoardOpen = useViewStore((s) => isFloatingBoardOpen(s, panel, phone))
   const activity = useBoardActivity(sessionId ?? '')
   const boardNews = useBoardNews(sessionId)
+  const subagents = useSubagentCounts(board ? sessionId : null)
   // 选中标签并打开面板；非焦点分屏点击时先聚焦该分屏。
   const select = (id: Tool['id']) => () => {
     if (context && !context.focused) focusPane(context.paneId)
@@ -188,6 +190,16 @@ function useBarTools({
       dot: boardNews,
       onSelect: select('board'),
     })
+    if (subagents.total > 0) {
+      tools.push({
+        id: 'subagents',
+        label: t('headerTools.subagents', { running: subagents.running, total: subagents.total }),
+        icon: SURFACE_ICON.subagents,
+        open: shownPane === 'subagents',
+        dot: subagents.waiting > 0 ? 'needs' : subagents.running > 0 ? 'news' : undefined,
+        onSelect: select('subagents'),
+      })
+    }
   }
   tools.push({
     id: 'files',

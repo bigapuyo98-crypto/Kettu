@@ -158,6 +158,7 @@ export type SidePane =
   | 'artifact'
   | 'plugin'
   | 'board'
+  | 'subagents'
   | 'sideChat'
   | 'botWork'
   | 'botMemory'
@@ -226,6 +227,7 @@ const SINGLE_TABS: readonly SidePane[] = [
   'git',
   'gitGraph',
   'board',
+  'subagents',
   'sideChat',
   'requests',
   'artifacts',
@@ -355,6 +357,9 @@ interface ViewStore {
   sideLast: Record<string, SidePane>
   /** Per panel, the one-per-session tabs its row holds, in the order they opened. */
   sideTabs: Record<string, SingleTab[]>
+  /** Panels where the user closed Sub-agents, until explicitly reopened. Not persisted. */
+  subagentsDismissed: Record<string, true>
+  subagentPaneReveal: { panel: string; childId: string } | null
   /** Per panel, the keys of its row's tabs as last shown: as they opened, then as dragged. */
   sideOrder: Record<string, string[]>
   /** Per panel, its file, diff and artifact tabs; at most one of them is the preview tab. */
@@ -454,6 +459,8 @@ export const useViewStore = create<ViewStore>()(() => ({
   showFinishedSubagents: saved.showFinishedSubagents === true,
   renamingIn: null,
   ...savedPanels(saved),
+  subagentsDismissed: {},
+  subagentPaneReveal: null,
   newSessionBoardMode: readNewSessionBoardMode(saved.newSessionBoardMode),
   boardLastOpen: saved.boardLastOpen === true,
   boardDraftChoice: {},
@@ -1807,6 +1814,31 @@ function boardManualChange(
   }
 }
 
+function subagentsManualChange(s: ViewStore, panel: string, open: boolean) {
+  if (open === !s.subagentsDismissed[panel]) return {}
+  const subagentsDismissed = { ...s.subagentsDismissed }
+  if (open) delete subagentsDismissed[panel]
+  else subagentsDismissed[panel] = true
+  return { subagentsDismissed }
+}
+
+export function autoOpenSubagentsPane(panel: string): void {
+  useViewStore.setState((s) => {
+    const shown = s.sidePane[panel]
+    if (s.subagentsDismissed[panel] || (shown && shown !== 'board')) return s
+    return {
+      sidePane: withPane(s.sidePane, panel, 'subagents'),
+      sideTabs: withTab(s.sideTabs, panel, 'subagents'),
+      sidePaneMaximized: shown ? s.sidePaneMaximized : false,
+    }
+  })
+}
+
+export function revealSubagentInPane(panel: string, childId: string): void {
+  toggleSidePane(panel, 'subagents', true)
+  useViewStore.setState({ subagentPaneReveal: { panel, childId } })
+}
+
 /**
  * Shows a kind in a session's side panel, a one-per-session kind joining the row as its tab, or
  * closes the panel when it already shows that kind. The row and its tabs stay when it closes.
@@ -1816,20 +1848,23 @@ export function toggleSidePane(panel: string, pane: SidePane, open?: boolean): v
     const shown = s.sidePane[panel] === pane
     const next = open ?? !shown
     const dockedBoard = pane === 'board' && !isBoardFloatingNow(s, panel)
+    const subagentPatch =
+      pane === 'subagents' && (next || shown) ? subagentsManualChange(s, panel, next) : {}
     if (next === shown) {
       if (dockedBoard && isNewSessionPanel(panel) && s.boardDraftChoice[panel] !== next) {
         return { boardDraftChoice: { ...s.boardDraftChoice, [panel]: next } }
       }
-      return s
+      return subagentPatch.subagentsDismissed ? subagentPatch : s
     }
     const boardPatch = dockedBoard ? boardManualChange(s, panel, next) : {}
-    if (shown) return { ...closedPanel(s, panel), ...boardPatch }
+    if (shown) return { ...closedPanel(s, panel), ...boardPatch, ...subagentPatch }
     return {
       sidePane: withPane(s.sidePane, panel, pane),
       sideTabs: withTab(s.sideTabs, panel, pane),
       // Changing tabs keeps a maximized panel as it is; opening it starts beside the thread.
       sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
       ...boardPatch,
+      ...subagentPatch,
     }
   })
 }
@@ -1842,6 +1877,7 @@ export function closeSidePanel(panel: string): void {
     return {
       ...closedPanel(s, panel),
       ...(closingBoard ? boardManualChange(s, panel, false) : {}),
+      ...(s.sidePane[panel] === 'subagents' ? subagentsManualChange(s, panel, false) : {}),
     }
   })
 }
@@ -1874,6 +1910,7 @@ export function openSingleTab(
       sideTabs: withTab(s.sideTabs, panel, tab),
       sidePaneMaximized: s.sidePane[panel] ? s.sidePaneMaximized : false,
       ...(dockedBoard ? boardManualChange(s, panel, true) : {}),
+      ...(tab === 'subagents' ? subagentsManualChange(s, panel, true) : {}),
       ...(after >= 0 &&
         !order.includes(key) && {
           sideOrder: { ...s.sideOrder, [panel]: order.toSpliced(after + 1, 0, key) },
@@ -1895,6 +1932,7 @@ export function removeSideTab(panel: string, tab: SingleTab): void {
     return {
       sideTabs,
       ...(closingBoard ? boardManualChange(s, panel, false) : {}),
+      ...(tab === 'subagents' ? subagentsManualChange(s, panel, false) : {}),
     }
   })
 }

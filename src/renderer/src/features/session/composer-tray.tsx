@@ -8,14 +8,44 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react'
+import { useTranslation } from 'react-i18next'
+import { isActivelyRunning } from '@shared/agent-host'
 import type { AgentId, ComputerUseView, SessionView } from '@shared/thread'
 import { emitAppEvent } from '@renderer/app/events'
+import { useSeconds } from '@renderer/lib/use-now'
 import { useBackLayer } from '@renderer/stores/back-layers'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import { QueueStack } from './queue-stack'
 import { SessionLiveDock } from './session-live-dock'
 import { TrayStateContext } from './tray-state-context'
 
 type TrayKind = 'state' | 'live' | 'queue'
+
+const TURN_INACTIVITY_MS = 20_000
+
+function WaitingForActivity({ sessionId }: { sessionId: string }) {
+  const since = useSessionsStore((s) => {
+    const summary = s.byId[sessionId]
+    return summary && isActivelyRunning(summary)
+      ? (summary.lastActivityAt ?? summary.turnStartedAt ?? null)
+      : null
+  })
+  return since !== null && <WaitingClock since={since} />
+}
+
+function WaitingClock({ since }: { since: number }) {
+  const { t } = useTranslation('session')
+  const elapsed = useSeconds() - since
+  if (elapsed < TURN_INACTIVITY_MS) return null
+  return (
+    <span
+      aria-live="off"
+      className="ks-tray__section px-3 py-1 text-caption text-warning tabular-nums"
+    >
+      {t('status.waitingForActivity', { seconds: Math.floor(elapsed / 1000) })}
+    </span>
+  )
+}
 
 type TrayProps = {
   /** The session's state row, the tray's topmost. */
@@ -149,6 +179,7 @@ export function ComposerTray(props: TrayProps) {
     >
       <div ref={stack} className="ks-tray__stack">
         {state && <TrayStateContext value={stateTray}>{state}</TrayStateContext>}
+        {session && <WaitingForActivity sessionId={session.id} />}
         {!props.alone && (
           <SessionLiveDock
             sessionId={props.session.id}

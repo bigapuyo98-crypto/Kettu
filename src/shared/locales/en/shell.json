@@ -1,6 +1,7 @@
 {
   "headerTools": {
     "board": "Board",
+    "subagents": "Sub-agents ({{running}} of {{total}} running)",
     "files": "Files",
     "closePane": "Close pane",
     "leaveSession": "Leave session",
@@ -111,6 +112,8 @@
   },
   "surfaces": {
     "tabs": "Side panel tabs",
+    "subagents": "Sub-agents",
+    "subagentsActivity": "{{running}} of {{total}} running, {{waiting}} waiting",
     "add": "Open in the side panel",
     "recording": "Recording",
     "kinds": {

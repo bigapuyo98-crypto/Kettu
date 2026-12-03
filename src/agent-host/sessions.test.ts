@@ -25,7 +25,7 @@ import { Projects } from './projects'
 import { ScratchFolders } from './scratch'
 import { HostError } from './errors'
 import { SessionTools } from './session-tools'
-import { SYNTHETIC_MODE_ID } from './session-updates'
+import { SYNTHETIC_MODE_ID, type MapperEffect } from './session-updates'
 import {
   fallbackTitle,
   SessionManager,
@@ -82,6 +82,7 @@ function manager(
     mcp?: SessionManagerDeps['mcp']
     diagnostics?: Diagnostics
     events?: Partial<SessionEvents>
+    now?: () => number
     scratch?: ScratchFolders
   } = {},
 ) {
@@ -118,6 +119,7 @@ function manager(
     reportsDir: path.join(dir, 'reports'),
     diagnostics: extra.diagnostics ?? new Diagnostics(),
     git: () => null,
+    now: extra.now,
     events: new Proxy(extra.events ?? {}, {
       get: (target, prop) => Reflect.get(target, prop) ?? (() => {}),
     }) as SessionEvents,
@@ -9578,7 +9580,159 @@ describe('sub-session permission inheritance and per-agent mode memory (#3400)',
 })
 
 describe('stop_session cascade teardown (#3505)', () => {
-  async function setupStopHarness(name: string, settings?: Record<string, unknown>) {
+  it('tracks real turn activity and replaces, rather than adds, cumulative subagent telemetry', async () => {
+    const summary = vi.fn<SessionEvents['summary']>()
+    let now = 10_000
+    const { sessions, targets, activePrompts, connection, repo } = await setupStopHarness(
+      'repo-live-activity',
+      undefined,
+      { now: () => now, events: { summary } },
+    )
+    connection.reportsBack = true
+    const parent = await sessions.create({ agentId: 'codex', projectPath: repo })
+    await sessions.open(parent.id)
+    await sessions.prompt(parent.id, [{ type: 'text', text: 'Review' }])
+    await vi.waitFor(() => expect(activePrompts.size).toBe(1))
+    const parentAcp = [...activePrompts.keys()][0]!
+    const target = targets.get(parentAcp)!
+    expect(sessions.summary(parent.id)).toMatchObject({
+      turnStartedAt: now,
+      lastActivityAt: now,
+    })
+    now += 1_000
+    target.apply({
+      patches: [{ op: 'session.update', changes: { title: 'Updated by polling' } }],
+      effects: [],
+    })
+    target.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: { kind: 'thought', id: 'thought', markdown: 'Working', streaming: true },
+        },
+      ],
+      effects: [],
+    })
+    summary.mockClear()
+    const append = () =>
+      target.apply({
+        patches: [{ op: 'entry.appendText', id: 'thought', text: ' more' }],
+        effects: [],
+      })
+    now = 13_999
+    append()
+    expect(summary).not.toHaveBeenCalled()
+    now = 14_000
+    append()
+    expect(summary).toHaveBeenCalledTimes(1)
+    expect(summary.mock.calls[0]?.[0]).toMatchObject({ id: parent.id, lastActivityAt: now })
+
+    const snapshot = (input: number, amount: number) => ({
+      tokens: { input, output: 0, total: input, thought: null, cacheRead: null, cacheWrite: null },
+      cost: { amount, currency: 'USD' },
+    })
+    const publish = (
+      changes: Omit<Extract<MapperEffect, { kind: 'subagent' }>, 'kind' | 'sessionId'>,
+    ) =>
+      target.apply({
+        patches: [],
+        effects: [{ kind: 'subagent', sessionId: 'child-live', ...changes }],
+      })
+    const startedAt = now - 5000
+    publish({ state: { kind: 'running' }, startedAt })
+    const parentThread = await sessions.open(parent.id)
+    const card = parentThread.entries.find((entry) => entry.kind === 'subagent')!
+    const child = card.sessionId
+    expect(sessions.summary(child)).toMatchObject({
+      createdAt: startedAt,
+      turnStartedAt: startedAt,
+      lastActivityAt: startedAt,
+    })
+    publish({
+      state: { kind: 'running' },
+      startedAt,
+      lastActivityAt: startedAt + 20,
+      title: 'Review',
+      model: 'provider/model',
+      thinking: 'low',
+      role: 'reviewer',
+      prompt: 'Read the repository',
+      output: 'Not final yet',
+      activityLabel: 'read',
+      preview: 'Reading',
+      turnCount: 1,
+      toolCount: 2,
+      recentSteps: [{ id: 'read', title: 'read', status: 'completed' }],
+      usageSnapshot: snapshot(40, 0.01),
+    })
+    publish({ state: { kind: 'running' }, usageSnapshot: snapshot(40, 0.01) })
+    publish({ state: { kind: 'running' }, usageSnapshot: snapshot(30, 0.02) })
+    expect((await sessions.open(child)).session).toMatchObject({
+      subagent: {
+        model: 'provider/model',
+        thinking: 'low',
+        role: 'reviewer',
+        activityLabel: 'read',
+        preview: 'Reading',
+        turnCount: 1,
+        toolCount: 2,
+        recentSteps: [{ title: 'read' }],
+      },
+      usage: snapshot(40, 0.01),
+    })
+    expect((await sessions.open(child)).entries).toMatchObject([
+      {
+        kind: 'session_message',
+        senderId: parent.id,
+        content: [{ type: 'text', text: 'Read the repository' }],
+      },
+    ])
+    activePrompts.get(parentAcp)!.resolve({ stopReason: 'end_turn', tokens: null })
+    activePrompts.delete(parentAcp)
+    await vi.waitFor(() => expect(sessions.summary(parent.id).status).toBe('ready'))
+    expect(sessions.summary(parent.id)).toMatchObject({
+      lastActivityAt: null,
+      stillRunning: { subagents: 1, reportsBack: true },
+    })
+    expect(sessions.runningWork([parent.id])).toMatchObject([{ subagents: ['Review'] }])
+
+    const idle = { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null } as const
+    publish({ state: idle, output: 'Finished review', usageSnapshot: snapshot(50, 0.03) })
+    publish({
+      state: idle,
+      prompt: 'Duplicate prompt',
+      output: 'Duplicate output',
+      usageSnapshot: snapshot(50, 0.03),
+    })
+    const finished = await sessions.open(child)
+    expect(finished.session.usage).toMatchObject(snapshot(50, 0.03))
+    expect(finished.entries).toMatchObject([
+      { kind: 'session_message', content: [{ type: 'text', text: 'Read the repository' }] },
+      { kind: 'agent', markdown: 'Finished review', streaming: false },
+      { kind: 'turn_end' },
+    ])
+    expect(sessions.summary(child).lastActivityAt).toBeNull()
+    expect(sessions.summary(parent.id).stillRunning).toBeNull()
+
+    now += 300
+    summary.mockClear()
+    publish({ usageSnapshot: snapshot(60, 0.04) })
+    expect(summary.mock.lastCall?.[0]).toMatchObject({ id: child, updatedAt: now })
+    expect(sessions.summary(child)).toMatchObject({ status: 'ready', updatedAt: now })
+    expect((await sessions.usages([child]))[0]?.usage).toMatchObject(snapshot(60, 0.04))
+
+    publish({
+      state: { ...idle, stopReason: 'cancelled' },
+      usageSnapshot: { tokens: null, cost: null },
+    })
+    expect((await sessions.usages([child]))[0]?.usage).toMatchObject({ tokens: null, cost: null })
+  })
+
+  async function setupStopHarness(
+    name: string,
+    settings?: Record<string, unknown>,
+    activity?: { now: () => number; events: Partial<SessionEvents> },
+  ) {
     const repo = path.join(dir, name)
     await mkdir(repo, { recursive: true })
 
@@ -9609,6 +9763,7 @@ describe('stop_session cascade teardown (#3505)', () => {
 
     const connection = {
       isClosed: false,
+      reportsBack: false,
       register: (id: string, target: SessionTarget) => {
         targets.set(id, target)
       },
@@ -9682,6 +9837,7 @@ describe('stop_session cascade teardown (#3505)', () => {
           restoreConfig: (_agentId: string, config: unknown) => config,
         },
         ...(settings ? { settings } : {}),
+        ...activity,
       },
     )
     await sessions.load()
@@ -9736,6 +9892,7 @@ describe('stop_session cascade teardown (#3505)', () => {
       cancelCalls,
       stopTaskCalls,
       closeSessionCalls,
+      connection,
     }
   }
 

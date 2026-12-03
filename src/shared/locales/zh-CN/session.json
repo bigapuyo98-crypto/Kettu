@@ -9,7 +9,8 @@
     "running": "运行中",
     "done": "已完成",
     "failed": "失败",
-    "cancelled": "已取消"
+    "cancelled": "已取消",
+    "waitingForActivity": "已等待 {{seconds}} 秒"
   },
   "summary": {
     "separator": " · ",
@@ -539,7 +540,26 @@
   },
   "subagent": {
     "fallbackTitle": "子智能体",
-    "tools_other": "{{count}} 个工具"
+    "tools_other": "{{count}} 个工具",
+    "pane": {
+      "emptyTitle": "暂无子智能体",
+      "emptyText": "此会话启动子智能体后，你可以在这里查看它的进度。",
+      "runningCount": "{{count}} 个运行中",
+      "completedCount": "{{count}} 个已完成",
+      "waitingCount": "{{count}} 个等待授权",
+      "failedCount": "{{count}} 个失败",
+      "cancelledCount": "{{count}} 个已取消",
+      "turn": "第 {{count}} 轮",
+      "tokens": "{{tokens}} token",
+      "starting": "正在启动...",
+      "inactive": "{{seconds}} 秒无活动",
+      "noEvents": "{{seconds}} 秒没有新事件",
+      "lastActive": "{{seconds}} 秒前有活动",
+      "recentSteps": "最近步骤",
+      "latestOutput": "最新输出",
+      "openFullView": "打开完整会话",
+      "stopFailed": "无法停止子智能体"
+    }
   },
   "subagentBar": {
     "runsFor": "{{agent}} 正在为 <parent/> 运行这个子智能体",

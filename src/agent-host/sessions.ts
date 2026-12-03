@@ -504,6 +504,7 @@ import {
   firstUserMessage,
   isStopReason,
   mergeConfig,
+  mergeSubagentUsage,
   newTurnScope,
   SYNTHETIC_MODE_ID,
   titleWithoutAhead,
@@ -1061,6 +1062,8 @@ interface Live {
   /** For a subagent: whether its own work is running, from its last state. */
   childRunning: boolean
   childStartedAt: number | null
+  lastActivityAt: number | null
+  lastBroadcastActivityAt: number | null
   mentioned: boolean
   permissions: Map<string, PendingRequest>
   /** Who answered the latest requests, by request id: a device, or null for a window. */
@@ -2395,6 +2398,10 @@ export class SessionManager {
       turnStartedAt:
         live && !(status === 'running' && live.thread.session.waitingBackground === true)
           ? (live.thread.session.turnStartedAt ?? null)
+          : null,
+      lastActivityAt:
+        live && ((live.turn && !live.turn.ended) || live.childRunning)
+          ? live.lastBroadcastActivityAt
           : null,
       activity:
         live &&
@@ -7050,6 +7057,8 @@ export class SessionManager {
       turn: null,
       childRunning: false,
       childStartedAt: null,
+      lastActivityAt: null,
+      lastBroadcastActivityAt: null,
       mentioned: false,
       permissions: new Map(),
       answered: new Map(),
@@ -7786,6 +7795,16 @@ export class SessionManager {
     return extra.length > 0 ? [...commands, ...extra] : [...commands]
   }
 
+  private noteActivity(live: Live, at: number): void {
+    live.lastActivityAt = Math.max(live.lastActivityAt ?? at, at)
+    if (
+      live.lastBroadcastActivityAt === null ||
+      live.lastActivityAt - live.lastBroadcastActivityAt >= 4_000
+    ) {
+      live.lastBroadcastActivityAt = live.lastActivityAt
+    }
+  }
+
   private applyOutput(live: Live, output: MapperOutput): void {
     if (live.closing) return
     const modelBefore =
@@ -7816,6 +7835,21 @@ export class SessionManager {
       !live.replaying &&
       patches.some((patch) => patch.op === 'session.update' && 'usage' in patch.changes)
     if (patches.length > 0) this.emit(live, patches)
+    if (
+      !live.replaying &&
+      ((live.turn && !live.turn.ended) || live.childRunning) &&
+      patches.some((patch) => {
+        const entry =
+          patch.op === 'entry.add'
+            ? patch.entry
+            : 'id' in patch
+              ? live.thread.byId[patch.id]
+              : undefined
+        return entry && ['agent', 'thought', 'tool', 'compaction'].includes(entry.kind)
+      })
+    ) {
+      this.noteActivity(live, this.now())
+    }
     if (hadUsagePatch) live.usageVersion++
     for (const tool of finished) {
       this.tellPlugins(
@@ -8119,7 +8153,7 @@ export class SessionManager {
           ? { worktree: cloneWorktreeRecord(parent.record.worktree) }
           : {}),
         title: effect.title ?? null,
-        createdAt: now,
+        createdAt: effect.startedAt ?? now,
         updatedAt: now,
         lastViewedAt: null,
         parentId: parent.id,
@@ -8168,7 +8202,26 @@ export class SessionManager {
       nextInfo.description = effect.description
       child.record.description = effect.description
     }
+    if (effect.model !== undefined) nextInfo.model = effect.model ?? undefined
+    if (effect.thinking !== undefined) nextInfo.thinking = effect.thinking ?? undefined
+    if (effect.role !== undefined) nextInfo.role = effect.role ?? undefined
+    if (effect.lastActivityAt !== undefined) nextInfo.lastActivityAt = effect.lastActivityAt
+    if (effect.activityLabel !== undefined) nextInfo.activityLabel = effect.activityLabel
+    if (effect.preview !== undefined) nextInfo.preview = effect.preview?.slice(0, 400) ?? null
+    if (effect.turnCount !== undefined) nextInfo.turnCount = effect.turnCount
+    if (effect.toolCount !== undefined) nextInfo.toolCount = effect.toolCount
+    if (effect.recentSteps !== undefined) nextInfo.recentSteps = effect.recentSteps.slice(-6)
     if (effect.canCancel !== undefined) nextInfo.canCancel = effect.canCancel
+    const usage = child.thread.session.usage
+    if (effect.usageSnapshot && !child.replaying) {
+      changes.updatedAt = child.record.updatedAt = now
+      changes.usage = {
+        used: usage?.used ?? 0,
+        size: usage?.size ?? 0,
+        ...mergeSubagentUsage(usage ?? undefined, effect.usageSnapshot),
+      }
+    }
+    this.applySubagentMessages(parent, child, effect)
     // The path is the agent's word: only one inside the folder it works in is kept.
     if (
       effect.worktree &&
@@ -8176,11 +8229,53 @@ export class SessionManager {
     ) {
       child.record.agentWorktree = { ...effect.worktree }
     }
+    if (effect.startedAt !== undefined && (child.childRunning || effect.state?.kind !== 'idle')) {
+      child.childStartedAt = effect.startedAt
+      changes.turnStartedAt = effect.startedAt
+    }
     if (effect.state) this.applySubagentState(child, effect.state, changes, nextInfo, now)
+    if (child.childRunning && effect.lastActivityAt != null)
+      this.noteActivity(child, effect.lastActivityAt)
     changes.subagent = nextInfo
     this.update(child, changes)
     this.persist(child)
     this.touch(child.id)
+  }
+
+  private applySubagentMessages(
+    parent: Live,
+    child: Live,
+    effect: Extract<MapperEffect, { kind: 'subagent' }>,
+  ): void {
+    const patches: Patch[] = []
+    if (effect.prompt && !child.thread.byId['subagent:prompt']) {
+      patches.push({
+        op: 'entry.add',
+        entry: {
+          kind: 'session_message',
+          id: 'subagent:prompt',
+          senderId: parent.id,
+          content: [{ type: 'text', text: effect.prompt }],
+        },
+      })
+    }
+    if (
+      effect.state?.kind === 'idle' &&
+      effect.output &&
+      !child.thread.order.some((id) => child.thread.byId[id]?.kind === 'agent')
+    ) {
+      patches.push({
+        op: 'entry.add',
+        entry: {
+          kind: 'agent',
+          id: 'subagent:output',
+          markdown: effect.output,
+          attachments: [],
+          streaming: false,
+        },
+      })
+    }
+    if (patches.length) this.emit(child, patches)
   }
 
   private applySubagentState(
@@ -8197,9 +8292,14 @@ export class SessionManager {
           clearTimeout(child.unloadTimer)
           child.unloadTimer = null
         }
-        if (!child.childRunning) child.childStartedAt = now
+        child.childStartedAt ??= now
+        if (!child.childRunning) {
+          child.lastActivityAt = child.lastBroadcastActivityAt = child.childStartedAt
+          changes.turnStartedAt = child.childStartedAt
+        }
         child.childRunning = true
         info.stateKnown = true
+        info.stopReason = null
         changes.status =
           state.kind === 'requires_action' || child.permissions.size > 0
             ? 'awaiting_permission'
@@ -8211,9 +8311,11 @@ export class SessionManager {
         const startedAt = child.childStartedAt
         child.childRunning = false
         child.childStartedAt = null
+        child.lastActivityAt = child.lastBroadcastActivityAt = null
         info.stateKnown = true
         info.stopReason = state.stopReason
         changes.updatedAt = now
+        changes.turnStartedAt = null
         if (state.error) {
           changes.status = 'failed'
           changes.error = state.error
@@ -8240,7 +8342,7 @@ export class SessionManager {
                 kind: 'turn_end',
                 id: this.nextId(child),
                 stopReason: state.stopReason,
-                durationMs: now - startedAt,
+                durationMs: Math.max(0, now - startedAt),
                 after: agentEntryBefore(child.thread),
               },
             },
@@ -14099,6 +14201,7 @@ export class SessionManager {
       },
     }
     live.turn = turn
+    live.lastActivityAt = live.lastBroadcastActivityAt = now
     live.cutNoticeId = null
     this.stopSuggesting(live.id)
     live.sender =
@@ -15128,7 +15231,10 @@ export class SessionManager {
     for (const ended of turn.ends.splice(0)) ended()
     if (turn.fallback) clearTimeout(turn.fallback)
     turn.fallback = null
-    if (live.turn === turn) live.turn = null
+    if (live.turn === turn) {
+      live.turn = null
+      live.lastActivityAt = live.lastBroadcastActivityAt = null
+    }
     live.sendNext = false
     live.sendNextInterSession = false
     if (turn.attachments.length > 0) void this.deps.attachments?.release(turn.attachments)
@@ -20676,6 +20782,7 @@ export class SessionManager {
     const startedAt = child.childStartedAt
     child.childRunning = false
     child.childStartedAt = null
+    child.lastActivityAt = child.lastBroadcastActivityAt = null
     child.background = false
     child.backgroundListed = false
     child.scheduled = 0
@@ -20689,6 +20796,7 @@ export class SessionManager {
       status: 'ready',
       error: null,
       updatedAt: now,
+      turnStartedAt: null,
       subagent: { ...info, stateKnown: true, stopReason: 'cancelled' },
     }
     if (startedAt !== null) {

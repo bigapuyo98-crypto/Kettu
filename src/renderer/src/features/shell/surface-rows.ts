@@ -10,6 +10,7 @@ import {
   Folder01Icon,
   GitBranchIcon,
   GitForkIcon,
+  Layers01Icon,
   ShapesIcon,
   Task01Icon,
 } from '@hugeicons/core-free-icons'
@@ -56,6 +57,7 @@ export type SurfaceRowId =
   | 'files'
   | 'git'
   | 'board'
+  | 'subagents'
   | 'artifacts'
   | 'sideChat'
   | 'requests'
@@ -72,6 +74,7 @@ export const SURFACE_ICON: Record<SurfaceRowId | SingleTab, IconSvgElement> = {
   git: GitBranchIcon,
   gitGraph: GitForkIcon,
   board: DashboardSquare02Icon,
+  subagents: Layers01Icon,
   artifacts: DashboardSquare02Icon,
   sideChat: BubbleChatQuestionIcon,
   requests: REQUESTS_ICON,
@@ -93,6 +96,7 @@ const ROWS: { id: SurfaceRowId; key: string | null; group: 0 | 1 }[] = [
   { id: 'files', key: 'F', group: 1 },
   { id: 'git', key: 'G', group: 1 },
   { id: 'board', key: 'B', group: 1 },
+  { id: 'subagents', key: 'S', group: 1 },
   { id: 'artifacts', key: 'A', group: 1 },
   { id: 'sideChat', key: null, group: 1 },
   { id: 'requests', key: 'R', group: 1 },
@@ -169,6 +173,7 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
     files: null,
     git: null,
     board: sessionId ? null : 'firstMessage',
+    subagents: sessionId ? null : 'firstMessage',
     artifacts: null,
     sideChat: sessionId ? null : 'firstMessage',
     requests: !sessionId
@@ -183,12 +188,12 @@ export function useSurfaceRows(panel: string, projectPath: string): SurfaceRow[]
   return ROWS.filter(
     (row) =>
       (bot || (row.id !== 'botWork' && row.id !== 'botMemory')) &&
-      (!subagent || (row.id !== 'board' && row.id !== 'sideChat')) &&
+      (!subagent || (row.id !== 'board' && row.id !== 'subagents' && row.id !== 'sideChat')) &&
       !(boardFloating && row.id === 'board'),
   ).map((row) => ({
     ...row,
     icon: SURFACE_ICON[row.id],
-    label: t(`surfaces.list.${row.id}`),
+    label: row.id === 'subagents' ? t('surfaces.subagents') : t(`surfaces.list.${row.id}`),
     shortcut: row.id === 'sideChat' ? formatShortcut('Mod+J') : null,
     off: reasons[row.id] ? t(OFF_TEXT[reasons[row.id]!]) : null,
     live: row.id === 'computer' && computer,

@@ -75,6 +75,7 @@ import { SiteMark } from '@renderer/features/browser/site-mark'
 import { markOf, rowOf, statusOf, useAddable } from '@renderer/features/devices/device-marks'
 import { DeviceRow } from '@renderer/features/devices/device-row'
 import { useSessionView } from '@renderer/features/session/use-thread'
+import { useSubagentCounts } from '@renderer/features/subagents/use-subagent-counts'
 import { runSessionMenuAccelerator } from '@renderer/features/sidebar/session-menu-model'
 import { requestCloseAllTerminals } from '@renderer/features/terminal/close-all-terminals-model'
 import { TerminalFolderSubmenu } from '@renderer/features/terminal/terminal-folder-menu'
@@ -376,6 +377,9 @@ function useSingleItems(
   const activity = useBoardActivity(sessionId ?? '')
   const boardNews = useBoardNews(sessionId)
   const chatNews = useSideChatNews(sessionId)
+  const { running, waiting, total } = useSubagentCounts(
+    tabs?.includes('subagents') ? sessionId : null,
+  )
   const computer = useSessionView(sessionId ?? '')?.computer?.control
   const sessionAgent = useSessionsStore((s) => (sessionId ? s.byId[sessionId]?.agentId : null))
 
@@ -385,13 +389,19 @@ function useSingleItems(
       .filter((kind) => includeBoard || kind !== 'board')
       .map((kind): SurfaceItem => {
         const selected = shown === kind
-        const name = t(`shell:surfaces.list.${kind}`)
-        const dot: SurfaceItem['dot'] =
-          kind === 'board' && boardNews === 'news' && activity.needs === 0
-            ? { tone: 'fox', label: t('shell:surfaces.news') }
-            : kind === 'sideChat' && chatNews
-              ? { tone: 'fox', label: t('shell:headerTools.sideChatNews') }
-              : null
+        const name =
+          kind === 'subagents' ? t('shell:surfaces.subagents') : t(`shell:surfaces.list.${kind}`)
+        let dot: SurfaceItem['dot'] = null
+        if (kind === 'board' && boardNews === 'news' && activity.needs === 0) {
+          dot = { tone: 'fox', label: t('shell:surfaces.news') }
+        } else if (kind === 'sideChat' && chatNews) {
+          dot = { tone: 'fox', label: t('shell:headerTools.sideChatNews') }
+        } else if (kind === 'subagents' && (waiting > 0 || running > 0)) {
+          dot = {
+            tone: waiting > 0 ? 'warning' : 'live',
+            label: t('shell:surfaces.subagentsActivity', { running, total, waiting }),
+          }
+        }
         const control: SurfaceItem['control'] =
           kind === 'computer' && computer ? (computer === 'you' ? 'you' : 'agent') : null
         const needs = kind === 'board' && !selected ? activity.needs : 0
@@ -429,6 +439,9 @@ function useSingleItems(
     activity.needs,
     boardNews,
     chatNews,
+    running,
+    waiting,
+    total,
     computer,
     sessionAgent,
     hostId,

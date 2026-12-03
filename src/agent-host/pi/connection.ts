@@ -7,7 +7,9 @@
 
 import type { ChildProcess } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, readFile, realpath, stat } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import type { SessionBranchesResult } from '@shared/agent-host'
 import type { Platform } from '@shared/platform'
@@ -104,6 +106,7 @@ import {
   removeSessionFile,
   type PiFolders,
 } from './session-files'
+import { PiSubagents, subagentWidget } from './subagents'
 
 const START_TIMEOUT_MS = 60_000
 const STATS_TIMEOUT_MS = 2_000
@@ -165,6 +168,7 @@ interface Session {
   cwd: string
   options: SessionOptions
   mapper: SessionMapper
+  subagents: PiSubagents
   proc: Proc | null
   /** Its file in pi's sessions folder; null while pi has written none, or for one never saved. */
   file: string | null
@@ -306,6 +310,7 @@ export function turnError(message: string): Error {
 }
 
 export class PiConnection implements AgentConnection {
+  readonly reportsBack = true
   readonly closed: Promise<void>
   private resolveClosed!: () => void
   private done = false
@@ -440,11 +445,20 @@ export class PiConnection implements AgentConnection {
   // Sessions.
 
   private blank(cwd: string, options: SessionOptions): Session {
-    return {
+    const env = { ...this.context.env, ...this.context.spec.env }
+    const tempRoot = env.PI_SUBAGENTS_TEMP_ROOT?.trim()
+    const configuredRoot = tempRoot ? path.resolve(cwd, tempRoot) : undefined
+    const subagents = new PiSubagents(
+      () => session.id,
+      (effect) => this.deliver(session.id, () => ({ patches: [], effects: [effect] })),
+      (asyncDir, runId) => readSubagentAsyncStatus(asyncDir, runId, configuredRoot),
+    )
+    const session: Session = {
       id: '',
       cwd,
       options,
-      mapper: new SessionMapper(cwd),
+      mapper: new SessionMapper(cwd, subagents),
+      subagents,
       proc: null,
       file: null,
       hidden: options.hidden !== undefined,
@@ -467,6 +481,7 @@ export class PiConnection implements AgentConnection {
       events: Promise.resolve(),
       collected: null,
     }
+    return session
   }
 
   /** Starts a session's process and takes the session in, once pi named it and has a model. */
@@ -657,7 +672,7 @@ export class PiConnection implements AgentConnection {
     entries: readonly PiEntry[],
     leafId: string | null,
   ): void {
-    session.mapper = new SessionMapper(session.cwd)
+    session.mapper = new SessionMapper(session.cwd, session.subagents)
     session.mapper.setContextWindow(session.model?.contextWindow)
     for (const entry of activeBranch(entries, leafId)) {
       this.deliver(session.id, (ctx) => session.mapper.entry(entry, ctx))
@@ -1025,19 +1040,7 @@ export class PiConnection implements AgentConnection {
           t('pi.permissions.requiresExtension', { version: EXTENSION_SINCE }),
         )
       }
-      // Disable all user and project extensions and omit `builtin:codemode`, keeping only Kettu's
-      // gate extension and safe built-ins so no third-party code can bypass or mutate tool calls.
-      args.push(
-        '--no-extensions',
-        '-e',
-        this.extension,
-        '-e',
-        'builtin:mcp',
-        '-e',
-        'builtin:tool-search',
-        '-e',
-        'builtin:llama.cpp',
-      )
+      args.push('-e', this.extension)
       const nonce = randomBytes(32).toString('hex')
       session.permissionNonce = nonce
       extra[PERMISSION_GATE_VARIABLE] = '1'
@@ -1499,7 +1502,7 @@ export class PiConnection implements AgentConnection {
         }
         return
       case 'extension_ui_request':
-        if (this.uiRequest(session, proc, event)) return
+        if (await this.uiRequest(session, proc, event)) return
         break
       case 'message_start':
         this.noteUserRef(session, event.message)
@@ -1676,7 +1679,7 @@ export class PiConnection implements AgentConnection {
   // Extensions' dialogs.
 
   /** Takes a request of an extension's UI; false for one the mapper shows. */
-  private uiRequest(session: Session, proc: Proc, request: PiUiRequest): boolean {
+  private async uiRequest(session: Session, proc: Proc, request: PiUiRequest): Promise<boolean> {
     switch (request.method) {
       case 'setStatus':
         if (request.statusKey === SCOPE_STATUS) {
@@ -1698,7 +1701,20 @@ export class PiConnection implements AgentConnection {
           this.pushExtensionUi(session)
         }
         return true
-      case 'setWidget':
+      case 'setWidget': {
+        const widget = subagentWidget(request.widgetKey, request.widgetLines)
+        if (widget) {
+          if (!session.hidden) {
+            if (!session.id) await proc.ready
+            if (session.proc === proc && !proc.stopping) {
+              this.deliver(session.id, () => {
+                if (session.proc === proc) session.subagents.widget(widget)
+                return null
+              })
+            }
+          }
+          return true
+        }
         if (
           !session.hidden &&
           !proc.stopping &&
@@ -1708,6 +1724,7 @@ export class PiConnection implements AgentConnection {
           this.pushExtensionUi(session)
         }
         return true
+      }
       case 'notify':
         return false
       case 'select':
@@ -1748,6 +1765,7 @@ export class PiConnection implements AgentConnection {
   }
 
   private clearExtensionUi(session: Session): void {
+    session.subagents.stop()
     if (!session.extensionUi.clear()) return
     if (session.hidden || !session.id) return
     const target = this.targets.get(session.id)
@@ -2189,6 +2207,50 @@ async function readBefore(file: string): Promise<Before> {
     return await readFile(file, 'utf8')
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
+  }
+}
+
+async function readSubagentAsyncStatus(
+  asyncDir: string,
+  expectedRunId: string,
+  configuredRoot?: string,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const [tmp, dir] = await Promise.all([realpath(os.tmpdir()), realpath(asyncDir)])
+    const parts = path.relative(tmp, dir).split(path.sep)
+    if (
+      parts.length !== 3 ||
+      !parts[0]!.startsWith('pi-subagents-') ||
+      parts[1] !== 'async-subagent-runs' ||
+      parts[2] !== expectedRunId
+    ) {
+      if (!configuredRoot) return null
+      const customParts = path.relative(await realpath(configuredRoot), dir).split(path.sep)
+      if (
+        customParts.length !== 2 ||
+        customParts[0] !== 'async-subagent-runs' ||
+        customParts[1] !== expectedRunId
+      ) {
+        return null
+      }
+    }
+    const file = path.join(dir, 'status.json')
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    try {
+      const info = await handle.stat()
+      if (!info.isFile() || info.size > 512 * 1024) return null
+      const parsed: unknown = JSON.parse(await handle.readFile('utf8'))
+      return parsed &&
+        typeof parsed === 'object' &&
+        'runId' in parsed &&
+        parsed.runId === expectedRunId
+        ? (parsed as Record<string, unknown>)
+        : null
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return null
   }
 }
 

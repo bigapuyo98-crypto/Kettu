@@ -1,6 +1,7 @@
 {
   "headerTools": {
     "board": "看板",
+    "subagents": "子智能体（{{total}} 个中有 {{running}} 个运行中）",
     "files": "文件",
     "closePane": "关闭窗格",
     "leaveSession": "离开会话",
@@ -111,6 +112,8 @@
   },
   "surfaces": {
     "tabs": "侧边面板的标签",
+    "subagents": "子智能体",
+    "subagentsActivity": "共 {{total}} 个，{{running}} 个运行中，{{waiting}} 个等待授权",
     "add": "在侧边面板里打开",
     "recording": "正在录屏",
     "kinds": {

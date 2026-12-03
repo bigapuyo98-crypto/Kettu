@@ -3,6 +3,7 @@ import {
   AiChat02Icon,
   AlertCircleIcon,
   ArrowRight01Icon,
+  ArrowUpRight01Icon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -12,6 +13,7 @@ import { Button } from '@renderer/components/ui/button'
 import {
   ContextMenu,
   ContextMenuContent,
+  ContextMenuItem,
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
 import { useMessageScroller } from '@renderer/components/ui/message-scroller'
@@ -19,11 +21,12 @@ import { RingSpinner } from '@renderer/components/ui/spinner'
 import { SessionMenuItems } from '@renderer/features/sidebar/session-menu'
 import { runSessionMenuAccelerator } from '@renderer/features/sidebar/session-menu-model'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
+import { usePane } from '@renderer/features/split/pane-context'
 import { duration } from '@renderer/lib/format'
 import { isMac } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
-import { openSession } from '@renderer/stores/view'
+import { focusPane, openSession, revealSubagentInPane } from '@renderer/stores/view'
 import { useRevealRequest, useRevealScroll } from '../reveal-subagent'
 import { useLoadSubagent, useProgressOf, useSubagentDigest } from '../subagent/progress'
 import { useEntry, useEntryAnimation } from '../use-thread'
@@ -32,7 +35,7 @@ import type { EntryProps } from './basic'
 // How long a block brought into view stays marked.
 const HIGHLIGHT_MS = 1600
 
-/** A sub-agent's progress in its parent's thread, opening its detail page. */
+/** A sub-agent's progress in its parent's thread, revealing it in the side panel. */
 export const SubagentCard = memo(function SubagentCard({ sessionId, entryId }: EntryProps) {
   const entry = useEntry(sessionId, entryId, 'subagent')
   const animation = useEntryAnimation(sessionId, entryId)
@@ -40,6 +43,7 @@ export const SubagentCard = memo(function SubagentCard({ sessionId, entryId }: E
   if (!entry) return null
   return (
     <SubagentBlock
+      sessionId={sessionId}
       entryId={entryId}
       childId={entry.sessionId}
       child={child}
@@ -49,17 +53,20 @@ export const SubagentCard = memo(function SubagentCard({ sessionId, entryId }: E
 })
 
 function SubagentBlock({
+  sessionId,
   entryId,
   childId,
   child,
   className,
 }: {
+  sessionId: string
   entryId: string
   childId: string
   child: SessionSummary | undefined
   className?: string
 }) {
   const { t } = useTranslation('session')
+  const pane = usePane()
   // Both: the ref is current at once for a reveal, and the state lets the observer follow the
   // root, a new element once the context menu wraps it.
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -114,7 +121,10 @@ function SubagentBlock({
         ref={header}
         variant="ghost"
         disabled={!child}
-        onClick={() => child && openSession(child.id, child.projectPath)}
+        onClick={() => {
+          if (pane && !pane.focused) focusPane(pane.paneId)
+          revealSubagentInPane(sessionId, childId)
+        }}
         className="ks-subagent__head focus-visible:ring-inset"
       >
         <HugeiconsIcon
@@ -180,6 +190,10 @@ function SubagentBlock({
         finalFocus={rename.menu.finalFocus}
         onKeyDown={(event) => runSessionMenuAccelerator(event, isMac)}
       >
+        <ContextMenuItem onClick={() => openSession(child.id, child.projectPath)}>
+          <HugeiconsIcon icon={ArrowUpRight01Icon} strokeWidth={1.9} aria-hidden />
+          {t('subagent.pane.openFullView')}
+        </ContextMenuItem>
         {/* A sub-agent's menu has no Delete: it goes when its parent goes. */}
         <SessionMenuItems
           summary={child}

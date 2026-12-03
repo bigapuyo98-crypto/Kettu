@@ -49,6 +49,7 @@ import type {
   PiUiRequest,
   PiUsage,
 } from './protocol'
+import { subagentToolTitle, type PiSubagents } from './subagents'
 
 /** A running command's output reaches the thread at most this often. */
 const OUTPUT_EVERY_MS = 150
@@ -267,7 +268,7 @@ export function toolFacts(name: string, args: unknown, cwd: string): ToolFacts {
   const mcp = mcpTool(name)
   const raw = Object.keys(input).length > 0 ? JSON.stringify(input, null, 2) : null
   return {
-    title: mcp ? t('codex.tool.mcp', mcp) : name,
+    title: name === 'subagent' ? subagentToolTitle(args) : mcp ? t('codex.tool.mcp', mcp) : name,
     toolKind: 'other',
     locations: [],
     content: [],
@@ -379,7 +380,10 @@ export class SessionMapper {
   private compactions = 0
   private compactedPending = false
 
-  constructor(private readonly cwd: string) {}
+  constructor(
+    private readonly cwd: string,
+    private readonly subagents?: PiSubagents,
+  ) {}
 
   /** The context window of the session's model, which the usage names as its size. */
   setContextWindow(size: number | null | undefined): void {
@@ -400,11 +404,13 @@ export class SessionMapper {
     switch (event.type) {
       case 'message_start':
         if (event.message.role === 'assistant') this.startReply(ctx, event.message)
+        else if (event.message.role === 'custom') this.subagents?.notify(event.message)
         break
       case 'message_update':
         this.delta(ctx, out, event.assistantMessageEvent)
         break
       case 'message_end':
+        if (event.message.role === 'custom') this.subagents?.notify(event.message)
         this.endMessage(ctx, out, event.message)
         break
       case 'tool_execution_start':
@@ -806,6 +812,7 @@ export class SessionMapper {
     const known = this.calls.get(callId)
     const input = args ?? known?.args ?? {}
     this.calls.set(callId, { name, args: input, shownAt: 0, shownText: '' })
+    if (name === 'subagent') this.subagents?.start(callId, input)
     if (this.hidden(name)) return
     const id = `t:${callId}`
     const facts = toolFacts(name, input, this.cwd)
@@ -842,6 +849,10 @@ export class SessionMapper {
     partial: PiToolResult | undefined,
   ): void {
     const call = this.calls.get(callId)
+    if (call?.name === 'subagent') {
+      this.subagents?.tool(callId, partial, false)
+      return
+    }
     const id = `t:${callId}`
     const existing = ctx.thread.byId[id]
     if (!call || existing?.kind !== 'tool' || !SHELL_TOOLS.has(call.name)) return
@@ -875,6 +886,8 @@ export class SessionMapper {
   ): void {
     const call = this.calls.get(callId) ?? { name, args: {}, shownAt: 0, shownText: '' }
     this.calls.delete(callId)
+    const summary =
+      name === 'subagent' ? this.subagents?.tool(callId, result, true, failed) : undefined
     const id = `t:${callId}`
     const existing = ctx.thread.byId[id]
     if (this.hidden(call.name)) {
@@ -903,6 +916,7 @@ export class SessionMapper {
       call.args,
       before,
     )
+    if (summary) content.unshift({ type: 'markdown', markdown: toLf(summary) })
     const line = record(result?.details).firstChangedLine
     const locations =
       !failed && typeof line === 'number' && line > 0 && existing.locations.length === 1

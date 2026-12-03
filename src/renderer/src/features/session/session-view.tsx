@@ -33,6 +33,7 @@ import {
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
 import { SHEET_INSIDE_RADIUS } from '@renderer/features/shell/sheet'
 import { usePane } from '@renderer/features/split/pane-context'
+import { useSubagentCounts } from '@renderer/features/subagents/use-subagent-counts'
 import { StepSentBack } from '@renderer/features/tasks/step-crumb'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
 import { errorMessage, host } from '@renderer/lib/host'
@@ -51,6 +52,7 @@ import { prefersReducedMotion } from '@renderer/stores/settings'
 import { focusSession, reloadSession, useThreadsStore } from '@renderer/stores/threads'
 import {
   isBoardFloatingNow,
+  autoOpenSubagentsPane,
   isBoardOverlayNow,
   isFloatingBoardOpen,
   MIN_FLOATING_BOARD_STAGE_PX,
@@ -764,6 +766,9 @@ function SessionBody({
             />
           )}
         </AnimatePresence>
+        {!isSubagent && !archived && !away && (
+          <SubagentsAutoOpen sessionId={sessionId} focused={focused} />
+        )}
         <Announcer summary={summary} name={name} />
       </div>
     </LinkSessionContext>
@@ -793,6 +798,19 @@ function useFloatingBoardGlide(sessionId: string, open: boolean, available: bool
     return () => clearTimeout(timer)
   }, [next.glide])
   return next
+}
+
+function SubagentsAutoOpen({ sessionId, focused }: { sessionId: string; focused: boolean }) {
+  const { running, waiting } = useSubagentCounts(sessionId)
+  const active = running + waiting
+  const previous = useRef({ sessionId, active: 0 })
+  useEffect(() => {
+    if (!focused && active > 0) return
+    const before = previous.current.sessionId === sessionId ? previous.current.active : 0
+    previous.current = { sessionId, active }
+    if (before === 0 && active > 0) autoOpenSubagentsPane(sessionId)
+  }, [sessionId, active, focused])
+  return null
 }
 
 /** An aria-live region for permission requests, questions and turn ends, which happen out of view. */

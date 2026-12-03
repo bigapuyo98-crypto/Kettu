@@ -277,7 +277,11 @@ interface Setup {
 }
 
 async function connect(
-  options: { version?: string | null; script?: (pi: FakePi, index: number) => void } = {},
+  options: {
+    version?: string | null
+    script?: (pi: FakePi, index: number) => void
+    env?: NodeJS.ProcessEnv
+  } = {},
 ): Promise<Setup> {
   const root = await tempDir()
   const agentDir = path.join(root, 'agent')
@@ -302,7 +306,7 @@ async function connect(
       shell: false,
       display: { command: 'pi', args: ['--mode', 'rpc'], env: {} },
     },
-    env: { HOME: root, PI_CODING_AGENT_DIR: agentDir },
+    env: { HOME: root, PI_CODING_AGENT_DIR: agentDir, ...options.env },
     spawn: (spawnOptions) => {
       const index = spawned.length
       const pi = new FakePi(spawnOptions, (fake) => {
@@ -1680,8 +1684,378 @@ describe('extension status and widgets (#1837)', () => {
   })
 })
 
+describe('Pi subagent RPC', () => {
+  it('reads only bounded async status files bound to the requested run under allowed roots', async () => {
+    const customRoot = await tempDir()
+    const { connection, spawned, cwd } = await connect({
+      env: { PI_SUBAGENTS_TEMP_ROOT: customRoot },
+    })
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const allowedRoot = await mkdtemp(path.join(os.tmpdir(), 'pi-subagents-rpc-'))
+    dirs.push(allowedRoot)
+    const defaultRuns = path.join(allowedRoot, 'async-subagent-runs')
+    const launchDir = path.join(defaultRuns, 'launch')
+    const completedDir = path.join(customRoot, 'async-subagent-runs', 'completion')
+    const redirectedDir = path.join(defaultRuns, 'unsafe-dir')
+    const linkDir = path.join(defaultRuns, 'unsafe-file')
+    const invalid = [
+      { id: 'nested', dir: path.join(defaultRuns, 'another-run', 'nested') },
+      { id: 'wrong-layout', dir: path.join(allowedRoot, 'unrelated', 'wrong-layout') },
+      { id: 'wrong-path', dir: path.join(defaultRuns, 'different-id') },
+      { id: 'wrong-json', dir: path.join(defaultRuns, 'wrong-json'), jsonId: 'different-id' },
+      {
+        id: 'oversized',
+        dir: path.join(defaultRuns, 'oversized'),
+        padding: 'x'.repeat(512 * 1024),
+      },
+    ]
+    const writeStatus = async (dir: string, status: unknown) => {
+      await mkdir(dir, { recursive: true })
+      await writeFile(path.join(dir, 'status.json'), JSON.stringify(status))
+    }
+    await writeStatus(launchDir, {
+      runId: 'launch',
+      steps: [{ recentTools: [{ tool: 'read', args: 'README.md', endMs: 1950 }] }],
+      totalTokens: { input: 25, output: 8, total: 33 },
+      totalCost: { inputTokens: 25, outputTokens: 8, costUsd: 0.04 },
+    })
+    await writeStatus(completedDir, {
+      runId: 'completion',
+      steps: [
+        {
+          tokens: { input: 40, output: 10 },
+          totalCost: { costUsd: 0.05 },
+          recentOutput: ['Earlier output'],
+        },
+      ],
+    })
+    const invalidUsage = { totalTokens: { input: 900, output: 0, total: 900 } }
+    await Promise.all(
+      invalid.map(({ id, dir, jsonId, padding }) =>
+        writeStatus(dir, { runId: jsonId ?? id, padding, ...invalidUsage }),
+      ),
+    )
+    await writeStatus(cwd, { runId: 'unsafe-dir', ...invalidUsage })
+    await symlink(cwd, redirectedDir, process.platform === 'win32' ? 'junction' : 'dir')
+    if (process.platform !== 'win32') {
+      const target = path.join(cwd, 'symlink-target.json')
+      await writeFile(target, JSON.stringify({ runId: 'unsafe-file', ...invalidUsage }))
+      await mkdir(linkDir, { recursive: true })
+      await symlink(target, path.join(linkDir, 'status.json'))
+      invalid.push({ id: 'unsafe-file', dir: linkDir })
+    }
+    invalid.push({ id: 'unsafe-dir', dir: redirectedDir })
+
+    const finished = (runId: string, asyncDir: string) => ({
+      type: 'message_start',
+      message: {
+        role: 'custom',
+        customType: 'subagent-notify',
+        content: [
+          'Background task completed: **scout**',
+          'Workflow receipt: /tmp/receipt.json',
+          '',
+          'Scheduled run from **Nightly scan** (schedule nightly).',
+          '',
+          'Finished',
+          '',
+          `Retention-managed async directory: ${asyncDir}`,
+          '',
+          'Parent action: Read the saved results above and resume the already-authorized parent task, or report completion. If approval is required, explicitly ask the user. Do not silently yield, rerun completed work, or infer new authorization.',
+        ].join('\n'),
+        display: true,
+        details: { runs: [{ runId, agent: 'scout', asyncDir, status: 'completed' }] },
+      },
+    })
+    const call = { toolName: 'subagent', toolCallId: 'launch' }
+    spawned[0]!.send(
+      ...invalid.map(({ id, dir }) => finished(id, dir)),
+      { type: 'tool_execution_start', ...call, args: { agent: 'scout', async: true } },
+      {
+        type: 'tool_execution_end',
+        ...call,
+        result: { details: { asyncId: 'launch', asyncDir: launchDir } },
+      },
+      finished('completion', completedDir),
+    )
+    const current = (id: string) =>
+      seen.effects
+        .filter((effect) => effect.kind === 'subagent')
+        .findLast((effect) => effect.sessionId.endsWith(`:${id}`))
+    await until(() => !!current('launch')?.usageSnapshot)
+    expect(current('launch')).toMatchObject({
+      state: { kind: 'running' },
+      usageSnapshot: { tokens: { total: 33 }, cost: { amount: 0.04 } },
+      recentSteps: [{ title: 'read', detail: 'README.md' }],
+    })
+    for (const { id } of invalid) {
+      expect(current(id), id).toMatchObject({ state: { kind: 'idle' } })
+      expect.soft(current(id)?.usageSnapshot, id).toBeUndefined()
+    }
+    expect.soft(current('completion')).toMatchObject({
+      state: { kind: 'idle', stopReason: 'end_turn' },
+      preview: 'Finished',
+      output: 'Finished',
+    })
+    await until(() => !!current('completion')?.usageSnapshot)
+    expect(current('completion')).toMatchObject({
+      preview: 'Finished',
+      usageSnapshot: { tokens: { total: 50 }, cost: { amount: 0.05 } },
+    })
+  })
+  it('consumes raw and malformed subagent widgets before extension UI and settles a cleared snapshot', async () => {
+    const { connection, spawned, cwd } = await connect()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const widget = (widgetKey: string, widgetLines: unknown) => ({
+      type: 'extension_ui_request',
+      id: widgetKey,
+      method: 'setWidget',
+      widgetKey,
+      widgetLines,
+    })
+    const snapshot = JSON.stringify({
+      kind: 'pi-subagents.async-status-snapshot',
+      generatedAt: 9000,
+      runs: [
+        {
+          id: 'job-1',
+          kind: 'subagent',
+          label: 'Scout',
+          state: 'running',
+          startedAt: 1000,
+          agent: 'scout',
+          model: 'example/small-model',
+          thinking: 'low',
+          activity: { lastActivityAt: 1200, currentTool: 'read', turnCount: 2, toolCount: 3 },
+          progressText: 'x'.repeat(450),
+        },
+      ],
+    })
+    spawned[0]!.send(
+      widget('subagent-fleet-status', ['Fleet status']),
+      widget('subagent-async', ['PI_SUBAGENT_ASYNC_JSON:{broken']),
+      widget('other-key', [
+        `PI_SUBAGENT_ASYNC_JSON:${snapshot.slice(0, 430)}`,
+        snapshot.slice(430),
+      ]),
+      widget('subagent-async', null),
+    )
+    await tick()
+    expect(seen.thread().session.extensionUi).toBeUndefined()
+    const effects = seen.effects.filter((effect) => effect.kind === 'subagent')
+    expect(effects).toMatchObject([
+      {
+        sessionId: `pi-subagent:${sessionId}:job-1`,
+        startedAt: 1000,
+        lastActivityAt: 1200,
+        activityLabel: 'read',
+        role: 'scout',
+        model: 'example/small-model',
+        thinking: 'low',
+        turnCount: 2,
+        toolCount: 3,
+        preview: 'x'.repeat(400),
+        state: { kind: 'running' },
+      },
+      {
+        sessionId: `pi-subagent:${sessionId}:job-1`,
+        state: { kind: 'idle', stopReason: 'end_turn' },
+      },
+    ])
+  })
+
+  it('aliases foreground progress to the final run id and keeps its cumulative final usage', async () => {
+    const { connection, spawned, cwd } = await connect()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const call = { toolName: 'subagent', toolCallId: 'call-1' }
+    const usage = { input: 20, output: 8, cacheRead: 3, cacheWrite: 2, cost: 0.04 }
+    spawned[0]!.send(
+      { type: 'tool_execution_start', ...call, args: { agent: 'scout', task: 'Inspect the tree' } },
+      {
+        type: 'tool_execution_update',
+        ...call,
+        partialResult: {
+          details: {
+            mode: 'single',
+            results: [
+              {
+                agent: 'scout',
+                task: '[prompt redacted]',
+                usage: { input: 10, output: 1, cost: 0.01 },
+              },
+            ],
+            progress: [
+              {
+                index: 0,
+                agent: 'scout',
+                task: '[prompt redacted]',
+                status: 'running',
+                lastActivityAt: 2000,
+                recentOutput: ['Reading files'],
+                currentTool: 'read',
+                inputTokens: 10,
+                outputTokens: 1,
+                recentTools: [{ tool: 'read', args: 'README.md', endMs: 1950 }],
+              },
+            ],
+          },
+        },
+      },
+      {
+        type: 'tool_execution_end',
+        ...call,
+        result: {
+          details: {
+            mode: 'single',
+            runId: 'real-1',
+            results: [{ agent: 'scout', exitCode: 0, finalOutput: 'Found the entry point', usage }],
+          },
+        },
+      },
+      {
+        type: 'message_start',
+        message: {
+          role: 'custom',
+          customType: 'subagent-notify',
+          content: 'Notification',
+          details: {
+            runs: [
+              {
+                runId: 'real-1',
+                agent: 'scout',
+                status: 'completed',
+                summary: 'Found the entry point',
+                usage,
+              },
+            ],
+          },
+        },
+      },
+    )
+    await tick()
+    expect(seen.thread().byId['t:call-1']).toMatchObject({
+      title: 'subagent - scout',
+      content: [{ type: 'markdown', markdown: expect.stringContaining('Found the entry point') }],
+    })
+    const effects = seen.effects.filter((effect) => effect.kind === 'subagent')
+    expect(new Set(effects.map((effect) => effect.sessionId)).size).toBe(1)
+    expect(effects[0]).toMatchObject({
+      lastActivityAt: 2000,
+      preview: 'Reading files',
+      state: { kind: 'running' },
+      prompt: 'Inspect the tree',
+      recentSteps: [{ id: 'read:1950', title: 'read', detail: 'README.md', status: 'completed' }],
+      usageSnapshot: { tokens: { total: 11 }, cost: { amount: 0.01, currency: 'USD' } },
+    })
+    expect(effects.at(-1)).toMatchObject({
+      state: { kind: 'idle', stopReason: 'end_turn', tokens: null },
+      usageSnapshot: { tokens: { total: 33 }, cost: { amount: 0.04, currency: 'USD' } },
+    })
+  })
+
+  it('keeps one background child between turns and settles it on the custom wake message', async () => {
+    const { connection, spawned, cwd } = await connect()
+    const { sessionId } = await connection.newSession(cwd)
+    const pi = spawned[0]!
+    const call = { toolName: 'subagent', toolCallId: 'launch-1' }
+    pi.send(
+      { type: 'agent_start' },
+      {
+        type: 'tool_execution_start',
+        ...call,
+        args: { agent: 'scout', task: 'Check tests', async: true },
+      },
+      {
+        type: 'tool_execution_end',
+        ...call,
+        result: { details: { mode: 'single', asyncId: 'job-1', results: [] } },
+      },
+      { type: 'agent_settled' },
+      {
+        type: 'extension_ui_request',
+        method: 'setWidget',
+        id: 'subagent-async',
+        widgetKey: 'subagent-async',
+        widgetLines: [
+          `PI_SUBAGENT_ASYNC_JSON:${JSON.stringify({
+            kind: 'pi-subagents.async-status-snapshot',
+            runs: [
+              {
+                id: 'job-1',
+                kind: 'subagent',
+                state: 'running',
+                activity: { lastActivityAt: 4000 },
+              },
+            ],
+          })}`,
+        ],
+      },
+    )
+    await tick()
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const effects = () => seen.effects.filter((effect) => effect.kind === 'subagent')
+    await until(() => effects().at(-1)?.lastActivityAt === 4000)
+    expect(seen.effects).toContainEqual(
+      expect.objectContaining({ kind: 'agentTurn', phase: 'ended' }),
+    )
+    expect(connection.reportsBack).toBe(true)
+    expect(effects().at(-1)).toMatchObject({
+      sessionId: `pi-subagent:${sessionId}:job-1`,
+      prompt: 'Check tests',
+      state: { kind: 'running' },
+    })
+
+    const message = {
+      role: 'custom',
+      customType: 'subagent-notify',
+      content: 'Notification',
+      details: { runs: [{ runId: 'job-1', status: 'completed', summary: 'Tests passed' }] },
+    }
+    pi.send({ type: 'message_start', message }, { type: 'message_end', message })
+    await until(() => effects().at(-1)?.state?.kind === 'idle')
+    expect(new Set(effects().map((effect) => effect.sessionId))).toEqual(
+      new Set([`pi-subagent:${sessionId}:job-1`]),
+    )
+    expect(effects().filter((effect) => effect.state?.kind === 'idle')).toEqual([
+      expect.objectContaining({
+        output: 'Tests passed',
+        state: { kind: 'idle', stopReason: 'end_turn', error: null, tokens: null },
+      }),
+    ])
+  })
+
+  it('settles a child when its Pi process exits', async () => {
+    const { connection, spawned, cwd } = await connect()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const pi = spawned[0]!
+    const call = { toolName: 'subagent', toolCallId: 'launch-1' }
+    pi.send(
+      { type: 'tool_execution_start', ...call, args: { agent: 'scout', task: 'Check tests' } },
+      {
+        type: 'tool_execution_end',
+        ...call,
+        result: { details: { asyncId: 'job-1', results: [] } },
+      },
+    )
+    const effects = () => seen.effects.filter((effect) => effect.kind === 'subagent')
+    await until(() => effects().at(-1)?.state?.kind === 'running')
+    pi.exit(1)
+    await until(() => effects().at(-1)?.state?.kind === 'idle')
+    expect(effects().at(-1)?.state).toMatchObject({ stopReason: 'cancelled' })
+  })
+})
+
 describe('Pi enforced permission gate for Routines and workflow steps', () => {
-  it('launches with --no-extensions, omits builtin:codemode, passes nonce/autoAllow, and rejects Pi < 1.0.0', async () => {
+  it('keeps extensions enabled, loads the gate, passes nonce/autoAllow, and rejects Pi < 1.0.0', async () => {
     const oldPi = await connect({ version: '0.99.0' })
     expect(oldPi.connection.allowsKettuTools).toBe(false)
     await expect(
@@ -1710,11 +2084,11 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
       mcpServers: [kettuServer, thirdParty],
     })
     const { args, env } = spawned[0]!.options
-    expect(args).toContain('--no-extensions')
-    expect(args).toContain('builtin:mcp')
-    expect(args).toContain('builtin:tool-search')
-    expect(args).toContain('builtin:llama.cpp')
-    expect(args).not.toContain('builtin:codemode')
+    expect(args).not.toContain('--no-extensions')
+    expect(args).not.toContain('builtin:mcp')
+    expect(args).not.toContain('builtin:tool-search')
+    expect(args).not.toContain('builtin:llama.cpp')
+    expect(args[args.indexOf('-e') + 1]).toMatch(/[/\\]extensions[/\\]/)
     expect(env[PERMISSION_GATE_VARIABLE]).toBe('1')
     expect(env[PERMISSION_NONCE_VARIABLE]).toMatch(/^[a-f0-9]{64}$/)
     const autoAllow = JSON.parse(env[PERMISSION_AUTO_ALLOW_VARIABLE]!) as string[]

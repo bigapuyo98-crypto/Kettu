@@ -7,7 +7,9 @@ import {
   type BackgroundTaskView,
   type ConfigOption,
   type Patch,
+  type SessionUsage,
   type StopReason,
+  type SubagentLiveStep,
   type ThreadEntry,
   type ThreadState,
   type TokenTotals,
@@ -66,6 +68,8 @@ export interface RequestCache {
   written: number
 }
 
+export type SubagentUsage = Pick<SessionUsage, 'tokens' | 'cost'>
+
 export type MapperEffect =
   | {
       kind: 'subagent'
@@ -74,6 +78,19 @@ export type MapperEffect =
       // Omitted fields are unchanged; null clears, as the subagents RFD specifies.
       title?: string | null
       description?: string | null
+      model?: string | null
+      thinking?: string | null
+      role?: string | null
+      startedAt?: number
+      lastActivityAt?: number | null
+      activityLabel?: string | null
+      preview?: string | null
+      turnCount?: number
+      toolCount?: number
+      recentSteps?: SubagentLiveStep[]
+      usageSnapshot?: SubagentUsage
+      prompt?: string
+      output?: string
       canCancel?: boolean
       state?: SubagentState
       /** A worktree the agent made for the subagent itself, which Kettu only shows. */
@@ -228,6 +245,25 @@ export function addTokenTotals(sum: TokenTotals | null, turn: TokenTotals): Toke
     thought: add(sum.thought, turn.thought),
     cacheRead: add(sum.cacheRead, turn.cacheRead),
     cacheWrite: add(sum.cacheWrite, turn.cacheWrite),
+  }
+}
+
+export function mergeSubagentUsage(
+  previous: SubagentUsage | undefined,
+  snapshot: SubagentUsage,
+): SubagentUsage {
+  // An empty snapshot retires a provisional child after its canonical run claims the usage.
+  if (!previous || (!snapshot.tokens && !snapshot.cost)) return snapshot
+  if (snapshot.tokens && previous.tokens && snapshot.tokens.total < previous.tokens.total) {
+    return previous
+  }
+  const cost = snapshot.cost
+  return {
+    tokens: snapshot.tokens ?? previous.tokens,
+    cost:
+      !cost || (previous.cost?.currency === cost.currency && previous.cost.amount > cost.amount)
+        ? previous.cost
+        : cost,
   }
 }
 

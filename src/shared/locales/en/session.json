@@ -9,7 +9,8 @@
     "running": "Running",
     "done": "Done",
     "failed": "Failed",
-    "cancelled": "Cancelled"
+    "cancelled": "Cancelled",
+    "waitingForActivity": "Waiting {{seconds}}s"
   },
   "summary": {
     "separator": " · ",
@@ -555,7 +556,26 @@
   "subagent": {
     "fallbackTitle": "Sub-agent",
     "tools_one": "{{count}} tool",
-    "tools_other": "{{count}} tools"
+    "tools_other": "{{count}} tools",
+    "pane": {
+      "emptyTitle": "No sub-agents yet",
+      "emptyText": "When this session starts a sub-agent, its progress shows here.",
+      "runningCount": "{{count}} running",
+      "completedCount": "{{count}} completed",
+      "waitingCount": "{{count}} waiting",
+      "failedCount": "{{count}} failed",
+      "cancelledCount": "{{count}} cancelled",
+      "turn": "Turn {{count}}",
+      "tokens": "{{tokens}} tok",
+      "starting": "Starting...",
+      "inactive": "No activity {{seconds}}s",
+      "noEvents": "No events for {{seconds}}s",
+      "lastActive": "Active {{seconds}}s ago",
+      "recentSteps": "Recent steps",
+      "latestOutput": "Latest output",
+      "openFullView": "Open full view",
+      "stopFailed": "Could not stop the sub-agent"
+    }
   },
   "subagentBar": {
     "runsFor": "{{agent}} runs this sub-agent for <parent/>",

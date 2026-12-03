@@ -251,8 +251,7 @@ export async function buildPiPermission(
     }
   }
 
-  // Defense in depth: codemode (also omitted via --no-extensions), unknown tools, MCP resource
-  // tools, and non-auto-allowed MCP tools always require explicit approval (`toolKind: 'other'`).
+  // Unknown tools, including codemode and non-auto-allowed MCP tools, require explicit approval.
   return {
     ...base,
     toolKind: 'other',

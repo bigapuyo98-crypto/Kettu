@@ -73,6 +73,7 @@ const isWebClient = (): boolean =>
 const keepWatchedLimit = (): number => (isWebClient() ? KEEP_WATCHED_WEB : KEEP_WATCHED_DESKTOP)
 
 const watched: string[] = [] // most recent last
+const retained = new Map<string, number>()
 // The sessions the split shows, folded panes included; they stay watched however many there are.
 let pinned: string[] = []
 const pending = new Map<string, PatchBatch[]>() // batches that arrived before their snapshot
@@ -466,6 +467,18 @@ export function keepWatched(sessionIds: readonly string[]): void {
   dropUnwatched()
 }
 
+/** Keeps a visible live monitor's thread out of the recent-session limit until it unmounts. */
+export function retainSessionWatch(sessionId: string): () => void {
+  retained.set(sessionId, (retained.get(sessionId) ?? 0) + 1)
+  void focusSession(sessionId)
+  return () => {
+    const remaining = retained.get(sessionId)! - 1
+    if (remaining > 0) retained.set(sessionId, remaining)
+    else retained.delete(sessionId)
+    dropUnwatched()
+  }
+}
+
 function clearSessionBuffers(sessionId: string): void {
   pending.delete(sessionId)
   pendingOverflow.delete(sessionId)
@@ -512,7 +525,9 @@ export function loadFullEntry(sessionId: string, entryId: string): Promise<void>
 
 /** Drops the sessions watched only as recent ones past the last few; the layout's stay. */
 function dropUnwatched(): void {
-  const recent = watched.filter((sessionId) => !pinned.includes(sessionId))
+  const recent = watched.filter(
+    (sessionId) => !pinned.includes(sessionId) && !retained.has(sessionId),
+  )
   const dropped = new Set(recent.slice(0, Math.max(0, recent.length - keepWatchedLimit())))
   for (let i = watched.length - 1; i >= 0; i--) {
     const sessionId = watched[i]!

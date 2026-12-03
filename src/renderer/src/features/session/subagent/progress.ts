@@ -2,10 +2,17 @@ import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { SessionSummary } from '@shared/agent-host'
 import { subagentRunning } from '@shared/session-groups'
-import type { StopReason, ThreadEntry, ToolEntry } from '@shared/thread'
+import type {
+  SessionUsage,
+  SessionView,
+  StopReason,
+  SubagentInfo,
+  ThreadEntry,
+  ToolEntry,
+} from '@shared/thread'
 import { errorMessage, host } from '@renderer/lib/host'
 import { secondsTime, subscribeSeconds } from '@renderer/lib/use-now'
-import { focusSession, useThreadsStore } from '@renderer/stores/threads'
+import { focusSession, retainSessionWatch, useThreadsStore } from '@renderer/stores/threads'
 
 export { subagentRunning }
 
@@ -27,6 +34,7 @@ export interface SubagentDigest {
   durationMs: number | null
   stopReason: StopReason | null
   canCancel: boolean
+  preview: string | null
 }
 
 export interface SubagentProgress {
@@ -46,6 +54,7 @@ export function digestOf(
   const steps: SubagentStep[] = []
   let durationMs: number | null = null
   let stopReason: StopReason | null = null
+  let preview: string | null = null
   for (const entry of entries) {
     if (entry?.kind === 'tool') {
       steps.push({
@@ -60,9 +69,18 @@ export function digestOf(
     } else if (entry?.kind === 'turn_end') {
       durationMs = entry.durationMs
       stopReason = entry.stopReason
+    } else if (entry?.kind === 'agent') {
+      preview = entry.markdown.slice(-400).trim() || preview
     }
   }
-  return { steps, tools: complete ? steps.length : null, durationMs, stopReason, canCancel }
+  return {
+    steps,
+    tools: complete ? steps.length : null,
+    durationMs,
+    stopReason,
+    canCancel,
+    preview,
+  }
 }
 
 /**
@@ -88,7 +106,7 @@ export function progressOf(
 // thread lists it as a block, which needs its tool calls without watching its thread.
 interface Read {
   key: string
-  digest: SubagentDigest
+  data: SubagentDigestOf
 }
 
 const READS_KEPT = 100
@@ -119,11 +137,7 @@ export function readSubagent(
       reads.delete(child.id)
       reads.set(child.id, {
         key,
-        digest: digestOf(
-          snapshot.entries,
-          snapshot.older === null,
-          snapshot.session.subagent?.canCancel ?? false,
-        ),
+        data: digestFromSession(snapshot.session, snapshot.entries, snapshot.older === null),
       })
       // The oldest read goes first: a Map keeps the order of insertion.
       for (const id of reads.keys()) {
@@ -156,17 +170,40 @@ export function useSubagentDigest(childId: string | undefined): SubagentDigest |
         state.session.subagent?.canCancel ?? false,
       )
     }
-    return read?.digest ?? null
+    return read?.data.digest ?? null
   }, [replica, read])
 }
 
-const digestsOfState = new WeakMap<object, SubagentDigest>()
+const digestsOfState = new WeakMap<object, SubagentDigestOf>()
+const NO_DIGEST: SubagentDigestOf = {
+  digest: null,
+  tokens: null,
+  usage: null,
+  info: null,
+  updatedAt: null,
+}
 
-/** A sub-agent's digest and its token total, as `useSubagentDigests` gives them. */
+/** A sub-agent's digest and session telemetry, live or from its last snapshot. */
 export interface SubagentDigestOf {
   digest: SubagentDigest | null
-  /** Its session's token total while its thread is loaded and the agent reports one. */
   tokens: number | null
+  usage: SessionUsage | null
+  info: SubagentInfo | null
+  updatedAt: number | null
+}
+
+function digestFromSession(
+  session: SessionView,
+  entries: readonly (ThreadEntry | undefined)[],
+  complete: boolean,
+): SubagentDigestOf {
+  return {
+    digest: digestOf(entries, complete, session.subagent?.canCancel ?? false),
+    tokens: session.usage?.tokens?.total ?? null,
+    usage: session.usage,
+    info: session.subagent ?? null,
+    updatedAt: session.updatedAt,
+  }
 }
 
 /** `useSubagentDigest` for several sub-agents at once, by id. */
@@ -179,19 +216,19 @@ export function useSubagentDigests(ids: readonly string[]): Record<string, Subag
       const replica = replicas[i]
       const state = replica?.state
       if (!state) {
-        out[id] = { digest: reads.get(id)?.digest ?? null, tokens: null }
+        out[id] = reads.get(id)?.data ?? NO_DIGEST
         return
       }
-      let digest = digestsOfState.get(state)
-      if (!digest) {
-        digest = digestOf(
+      let data = digestsOfState.get(state)
+      if (!data) {
+        data = digestFromSession(
+          state.session,
           state.order.map((entryId) => state.byId[entryId]),
           replica.older === null,
-          state.session.subagent?.canCancel ?? false,
         )
-        digestsOfState.set(state, digest)
+        digestsOfState.set(state, data)
       }
-      out[id] = { digest, tokens: state.session.usage?.tokens?.total ?? null }
+      out[id] = data
     })
     return out
     // The version stands for the reads kept, which the map itself does not change identity for.
@@ -225,7 +262,11 @@ export function useSubagentProgress(child: SessionSummary): SubagentProgress {
 }
 
 /** Loads progress for a visible sub-agent card: watches it while running, reads it once when done. */
-export function useLoadSubagent(child: SessionSummary | undefined, visible: boolean): void {
+export function useLoadSubagent(
+  child: SessionSummary | undefined,
+  visible: boolean,
+  { retainWatch = false }: { retainWatch?: boolean } = {},
+): void {
   const id = child?.id
   const running = !!child && subagentRunning(child)
   const loaded = useThreadsStore((s) => (id ? !!s.replicas[id] : false))
@@ -235,8 +276,10 @@ export function useLoadSubagent(child: SessionSummary | undefined, visible: bool
   // Once per change, never again when the replica goes: blocks in view would otherwise take
   // turns pushing each other out of the few sessions kept watched.
   useEffect(() => {
-    if (id && visible && running) void focusSession(id)
-  }, [id, visible, running])
+    if (!id || !visible || !running) return
+    if (retainWatch) return retainSessionWatch(id)
+    void focusSession(id)
+  }, [id, visible, running, retainWatch])
 
   useEffect(() => {
     if (!id || !status || updatedAt === undefined || !visible || running || loaded) return

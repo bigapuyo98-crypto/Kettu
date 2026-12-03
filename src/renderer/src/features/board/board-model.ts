@@ -40,7 +40,7 @@ const childIndexes = new WeakMap<
  * The sessions under each parent, made once for each version of the sessions: every pane's board
  * button reads its children on every update, which scanned every session each time.
  */
-function childrenOf(
+export function childrenOf(
   byId: Readonly<Record<string, SessionSummary>>,
   parentId: string,
 ): readonly SessionSummary[] {

@@ -531,6 +531,14 @@ export interface TokenTotals {
   cacheWrite: number | null
 }
 
+export interface SubagentLiveStep {
+  id: string
+  title: string
+  detail?: string | null
+  status: 'in_progress' | 'completed' | 'failed'
+  startedAt?: number
+}
+
 export interface SubagentInfo {
   description: string | null // the parent's description of the child's purpose
   canCancel: boolean // the child's `capabilities.cancel`
@@ -538,6 +546,14 @@ export interface SubagentInfo {
   stopReason: string | null // from the last `idle` state
   /** The model id of the child's latest request, which can differ from its parent's model. */
   model?: string
+  thinking?: string
+  role?: string
+  lastActivityAt?: number | null
+  activityLabel?: string | null
+  preview?: string | null
+  turnCount?: number
+  toolCount?: number
+  recentSteps?: SubagentLiveStep[]
 }
 
 /** 挂起的配置切换正在等待什么结束，或已在重启切换中。 */

@@ -67,6 +67,25 @@ describe('threads store performance and digests', () => {
     vi.resetModules()
   })
 
+  it('keeps every visible monitor thread live past the web recent-session limit and releases it', async () => {
+    vi.stubGlobal('window', { kettu: { client: 'web' } })
+    hostMock.mockImplementation(async (method: string, { sessionId }: { sessionId: string }) => {
+      if (method === 'sessions.open') return snapshot(sessionId, [])
+    })
+    const { focusSession, retainSessionWatch, useThreadsStore } = await import('./threads')
+    const releaseFirst = retainSessionWatch('first')
+    const releaseSecond = retainSessionWatch('second')
+    await focusSession('recent')
+    expect(Object.keys(useThreadsStore.getState().replicas)).toEqual(['first', 'second', 'recent'])
+    expect(hostMock).not.toHaveBeenCalledWith('sessions.unwatch', { sessionId: 'first' })
+    releaseFirst()
+    expect(hostMock).toHaveBeenCalledWith('sessions.unwatch', { sessionId: 'first' })
+    expect(useThreadsStore.getState().replicas.first).toBeUndefined()
+    expect(useThreadsStore.getState().replicas.second?.status).toBe('ready')
+    releaseSecond()
+    expect(Object.keys(useThreadsStore.getState().replicas)).toEqual(['recent'])
+  })
+
   it('loads a digested tool entry on demand, deduplicates calls, and preserves fresher status', async () => {
     const digested: DigestedToolEntry = {
       kind: 'tool',
