@@ -236,6 +236,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     version: string
     busyRef: { count: number }
     liveRef: { count: number }
+    signInReply?: 'oauth-personal' | 'pending' | null
     activeTurnRef?: { count: number }
     diagnostics?: Diagnostics
     addedAgents?: HostSettings['addedAgents']
@@ -303,7 +304,8 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     const driver: ProcessDriver = {
       kind: 'process',
       connect: (_transport, ctx) => {
-        ctx.hooks.signInShown?.('oauth-personal')
+        const { signInReply = 'oauth-personal' } = options
+        if (signInReply !== 'pending') ctx.hooks.signInShown?.(signInReply)
         return fakeConnection
       },
     }
@@ -374,39 +376,45 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     return agents
   }
 
-  it('reads limits in-process via ACP /usage while default account is busy on agy 1.5.31+', async () => {
-    const busyRef = { count: 1 }
-    const liveRef = { count: 1 }
-    const runProgram = vi.fn<(_: ProgramOptions) => Promise<ProgramRun>>()
-    const readLiveLimits = vi.fn(async () => [
+  function mockLiveLimits() {
+    return vi.fn(async (): Promise<PlanLimit[] | null> => [
       {
         window: 'five_hour_gemini_models',
         label: '5-hour · Gemini Models',
         usedPercent: 42,
         resetsAt: Date.now() + 3600_000,
-        state: 'ok' as const,
+        state: 'ok',
         observedAt: Date.now(),
       },
     ])
+  }
 
-    const agents = await createAgyManager({
-      version: '1.5.31',
-      busyRef,
-      liveRef,
-      readLiveLimits,
-      runProgram,
-    })
+  it.each(['oauth-personal', 'pending'] as const)(
+    'reads limits via ACP /usage while busy on agy 1.5.31+ with sign-in reply %s',
+    async (signInReply) => {
+      const readLiveLimits = mockLiveLimits()
+      const runProgram = vi.fn<(_: ProgramOptions) => Promise<ProgramRun>>()
+      const agents = await createAgyManager({
+        version: '1.5.31',
+        busyRef: { count: 1 },
+        liveRef: { count: 1 },
+        signInReply,
+        readLiveLimits,
+        runProgram,
+      })
 
-    await agents.refreshLimits('antigravity')
-    expect(readLiveLimits).toHaveBeenCalledTimes(1)
-    expect(runProgram).not.toHaveBeenCalled()
-    expect(agents.status('antigravity').limits[0]?.usedPercent).toBe(42)
-    await agents.stopAll()
-  })
+      try {
+        await agents.refreshLimits('antigravity')
+        expect(readLiveLimits).toHaveBeenCalledTimes(1)
+        expect(runProgram).not.toHaveBeenCalled()
+        expect(agents.status('antigravity').limits[0]?.usedPercent).toBe(42)
+      } finally {
+        await agents.stopAll()
+      }
+    },
+  )
 
-  it('defers while busy on agy < 1.5.31 and flushes immediately once idle without waiting 60s cooldown', async () => {
-    const busyRef = { count: 1 }
-    const liveRef = { count: 1 }
+  function mockUsageProgram() {
     const usageJson = JSON.stringify({
       status: 'SUCCESS',
       command: {
@@ -428,11 +436,100 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
         },
       },
     })
-    const runProgram = vi.fn(async (): Promise<ProgramRun> => {
+    return vi.fn(async (): Promise<ProgramRun> => {
       const output = new TextRing(4096)
       output.push(usageJson)
       return { code: 0, signal: null, timedOut: false, aborted: false, output, stdout: usageJson }
     })
+  }
+
+  it.each([1, 0])(
+    'skips background usage after ACP reports no plan (busy count %i)',
+    async (count) => {
+      const readLiveLimits = mockLiveLimits()
+      const runProgram = mockUsageProgram()
+      const agents = await createAgyManager({
+        version: '1.5.31',
+        busyRef: { count },
+        liveRef: { count: 1 },
+        signInReply: null,
+        readLiveLimits,
+        runProgram,
+      })
+
+      try {
+        await agents.refreshLimits('antigravity')
+        expect(readLiveLimits).not.toHaveBeenCalled()
+        expect(runProgram).not.toHaveBeenCalled()
+        expect(agents.status('antigravity').limitsError).toBeUndefined()
+        await expect(agents.refreshLimits('antigravity', { force: true })).rejects.toThrow(
+          /no Google plan/,
+        )
+      } finally {
+        await agents.stopAll()
+      }
+    },
+  )
+
+  it.each([{ limits: null }, { limits: [] }])(
+    'waits for idle after a busy ACP /usage read returns $limits on agy 1.5.31+',
+    async ({ limits }) => {
+      const busyRef = { count: 1 }
+      const readLiveLimits = mockLiveLimits().mockResolvedValueOnce(limits)
+      const runProgram = mockUsageProgram()
+      const agents = await createAgyManager({
+        version: '1.5.31',
+        busyRef,
+        liveRef: { count: 1 },
+        readLiveLimits,
+        runProgram,
+      })
+
+      try {
+        await agents.refreshLimits('antigravity')
+        agents.sessionActivityChanged('antigravity')
+        await agents.refreshLimits('antigravity')
+        expect(readLiveLimits).toHaveBeenCalledTimes(1)
+        expect(runProgram).not.toHaveBeenCalled()
+
+        busyRef.count = 0
+        agents.sessionActivityChanged('antigravity')
+        await vi.waitFor(() => expect(agents.status('antigravity').limits[0]?.usedPercent).toBe(40))
+        expect(runProgram).toHaveBeenCalledTimes(1)
+        expect(readLiveLimits).toHaveBeenCalledTimes(1)
+      } finally {
+        await agents.stopAll()
+      }
+    },
+  )
+
+  it('discards the queued idle read when the host stops', async () => {
+    const busyRef = { count: 1 }
+    const readLiveLimits = mockLiveLimits().mockResolvedValueOnce(null)
+    const runProgram = mockUsageProgram()
+    const agents = await createAgyManager({
+      version: '1.5.32',
+      busyRef,
+      liveRef: { count: 1 },
+      readLiveLimits,
+      runProgram,
+    })
+
+    try {
+      await agents.refreshLimits('antigravity')
+      busyRef.count = 0
+      agents.sessionActivityChanged('antigravity')
+    } finally {
+      await agents.stopAll()
+    }
+    expect(readLiveLimits).toHaveBeenCalledTimes(1)
+    expect(runProgram).not.toHaveBeenCalled()
+  })
+
+  it('defers while busy on agy < 1.5.31 and flushes immediately once idle without waiting 60s cooldown', async () => {
+    const busyRef = { count: 1 }
+    const liveRef = { count: 1 }
+    const runProgram = mockUsageProgram()
 
     const agents = await createAgyManager({
       version: '1.5.30',

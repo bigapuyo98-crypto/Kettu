@@ -7063,6 +7063,7 @@ export class AgentManager {
     if (beforeSync.accountSwitched || slot.agyPlanNeedsRefresh) {
       await this.releaseAfterAntigravitySwitch(slot)
     }
+    if (!force && !ownHome && slot.signInAnswered && method === null) return
     // Isolated probe accounts (added accounts and file-backed default accounts) run `agy usage --json`
     // in a probe home without `conversations/`, avoiding races with active ACP sessions. Keyring-backed
     // default accounts prefer in-process ACP `/usage` on agy 1.5.31+ while busy, or defer.
@@ -7377,7 +7378,10 @@ export class AgentManager {
 
   /** Whether reading Antigravity limits right now must be deferred due to busy sessions. */
   private shouldDeferAntigravityUsage(slot: Slot): boolean {
-    return this.antigravityUsageBusy(slot) && !this.canReadAntigravityOverAcp(slot)
+    return (
+      this.antigravityUsageBusy(slot) &&
+      (slot.limitsDeferred || !this.canReadAntigravityOverAcp(slot))
+    )
   }
 
   private clearAntigravityLimitsDeferred(slot: Slot): void {
