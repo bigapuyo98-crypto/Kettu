@@ -25,6 +25,7 @@ import { EnvironmentService } from '../shell-env'
 import { TextRing } from '../ring'
 import { newTurnScope } from '../session-updates'
 import { tempFolder } from '../testing/temp'
+import { antigravityAuthStateFile } from '../vendor-usage/antigravity'
 import { AcpConnection, inProcessTransport } from './connection'
 
 const USAGE_MARKDOWN_1 = [
@@ -237,6 +238,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     busyRef: { count: number }
     liveRef: { count: number }
     signInReply?: 'oauth-personal' | 'pending' | null
+    savedOAuth?: boolean
     activeTurnRef?: { count: number }
     diagnostics?: Diagnostics
     addedAgents?: HostSettings['addedAgents']
@@ -244,6 +246,11 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     runProgram?: (opts: ProgramOptions) => Promise<ProgramRun>
   }) {
     const root = await tempFolder('kettu-agy-refresh-')
+    if (options.savedOAuth) {
+      const authState = antigravityAuthStateFile(root)
+      await mkdir(path.dirname(authState), { recursive: true })
+      await writeFile(authState, JSON.stringify({ methodId: 'oauth-personal' }))
+    }
     const program = path.join(root, 'agy')
     await writeFile(program, `#!/bin/sh\necho "${options.version}"\n`, { mode: 0o755 })
     await chmod(program, 0o755)
@@ -318,7 +325,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
       env: new EnvironmentService({
         platform,
         nodeRuntime,
-        baseEnv: { HOME: root, PATH: process.env.PATH ?? '' },
+        baseEnv: { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? '' },
         resolve: async ({ baseEnv }) => ({
           env: baseEnv,
           source: 'inherited',
@@ -443,9 +450,14 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     })
   }
 
-  it.each([1, 0])(
-    'skips background usage after ACP reports no plan (busy count %i)',
-    async (count) => {
+  it.each([
+    { count: 1, savedOAuth: false },
+    { count: 0, savedOAuth: false },
+    { count: 1, savedOAuth: true },
+    { count: 0, savedOAuth: true },
+  ])(
+    'skips background usage after ACP reports no plan (busy count $count, saved OAuth $savedOAuth)',
+    async ({ count, savedOAuth }) => {
       const readLiveLimits = mockLiveLimits()
       const runProgram = mockUsageProgram()
       const agents = await createAgyManager({
@@ -453,6 +465,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
         busyRef: { count },
         liveRef: { count: 1 },
         signInReply: null,
+        savedOAuth,
         readLiveLimits,
         runProgram,
       })
@@ -462,9 +475,14 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
         expect(readLiveLimits).not.toHaveBeenCalled()
         expect(runProgram).not.toHaveBeenCalled()
         expect(agents.status('antigravity').limitsError).toBeUndefined()
-        await expect(agents.refreshLimits('antigravity', { force: true })).rejects.toThrow(
-          /no Google plan/,
-        )
+        const forced = agents.refreshLimits('antigravity', { force: true })
+        if (savedOAuth) {
+          await forced
+          expect(runProgram).toHaveBeenCalledTimes(1)
+          expect(agents.status('antigravity').limits[0]?.usedPercent).toBe(40)
+        } else {
+          await expect(forced).rejects.toThrow(/no Google plan/)
+        }
       } finally {
         await agents.stopAll()
       }
@@ -503,27 +521,62 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     },
   )
 
-  it('discards the queued idle read when the host stops', async () => {
-    const busyRef = { count: 1 }
-    const readLiveLimits = mockLiveLimits().mockResolvedValueOnce(null)
-    const runProgram = mockUsageProgram()
+  it.each(['queued', 'dequeued'])(
+    'discards the %s idle read when the host stops',
+    async (phase) => {
+      const busyRef = { count: 1 }
+      const readLiveLimits = mockLiveLimits().mockResolvedValueOnce(null)
+      const runProgram = mockUsageProgram()
+      const agents = await createAgyManager({
+        version: '1.5.32',
+        busyRef,
+        liveRef: { count: 1 },
+        readLiveLimits,
+        runProgram,
+      })
+
+      await agents.refreshLimits('antigravity')
+      const refresh = vi.spyOn(agents, 'refreshLimits')
+      const opening = Promise.withResolvers<void>()
+      try {
+        void agents.whileOpening('antigravity', opening.promise)
+        busyRef.count = 0
+        agents.sessionActivityChanged('antigravity')
+        if (phase === 'dequeued') {
+          await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1))
+          expect(runProgram).not.toHaveBeenCalled()
+        }
+      } finally {
+        await agents.stopAll()
+        opening.resolve()
+      }
+      await refresh.mock.results[0]?.value
+      expect(readLiveLimits).toHaveBeenCalledTimes(1)
+      expect(runProgram).not.toHaveBeenCalled()
+    },
+  )
+
+  it('does not launch a fallback /usage after the host stops during a CLI read', async () => {
+    const reply = Promise.withResolvers<ProgramRun>()
+    const runProgram = mockUsageProgram().mockReturnValueOnce(reply.promise)
     const agents = await createAgyManager({
       version: '1.5.32',
-      busyRef,
+      busyRef: { count: 0 },
       liveRef: { count: 1 },
-      readLiveLimits,
       runProgram,
     })
 
+    const read = agents.refreshLimits('antigravity')
     try {
-      await agents.refreshLimits('antigravity')
-      busyRef.count = 0
-      agents.sessionActivityChanged('antigravity')
+      await vi.waitFor(() => expect(runProgram).toHaveBeenCalledTimes(1))
     } finally {
       await agents.stopAll()
+      const output = new TextRing(4096)
+      output.push('unknown command usage')
+      reply.resolve({ code: 1, signal: null, timedOut: false, aborted: false, output, stdout: '' })
     }
-    expect(readLiveLimits).toHaveBeenCalledTimes(1)
-    expect(runProgram).not.toHaveBeenCalled()
+    await read
+    expect(runProgram).toHaveBeenCalledTimes(1)
   })
 
   it('defers while busy on agy < 1.5.31 and flushes immediately once idle without waiting 60s cooldown', async () => {

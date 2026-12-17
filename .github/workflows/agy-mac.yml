@@ -11,6 +11,8 @@ jobs:
   package:
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      APP_VERSION: 0.1.80-agy.2
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,7 +35,7 @@ jobs:
           pnpm exec vitest run src/agent-host/acp/agy-usage-refresh.test.ts \
             src/agent-host/antigravity-usage.test.ts src/agent-host/antigravity-sign-in.test.ts \
             src/agent-host/acp/antigravity.test.ts src/agent-host/acp/antigravity-agents.test.ts
-      - run: npm pkg set version=0.1.80-agy.1
+      - run: npm pkg set "version=$APP_VERSION"
       - run: node tools/install/cua-driver.mjs
       - run: pnpm build
         env:
@@ -53,7 +55,7 @@ jobs:
           codesign --verify --deep --strict "$app"
           test "$(lipo -archs "$app/Contents/MacOS/Kettu")" = arm64
           test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = sh.kettu.app
-          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 0.1.80-agy.1
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$APP_VERSION"
           test -d "$app/Contents/PlugIns/KettuDockTile.docktileplugin"
           cd dist
           shasum -a 256 *.dmg | tee SHA256SUMS

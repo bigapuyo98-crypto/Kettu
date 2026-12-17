@@ -7042,7 +7042,26 @@ export class AgentManager {
    */
   private async readAntigravityLimits(slot: Slot, force = false, probePlan = false): Promise<void> {
     await slot.h.binaryVersionAsked
-    const { ownHome, home } = this.antigravityHome(slot)
+    const account = this.antigravityHome(slot)
+    const version = this.antigravityUsageVersion(slot, account.ownHome)
+    if (!versionAtLeast(version, ANTIGRAVITY_USAGE_VERSION)) return
+
+    const { method } = await this.syncAntigravityUsageIdentity(slot, 'before')
+    if (this.skipAntigravityUsage(slot, account.ownHome, force)) return
+    if (this.antigravityUsageBusy(slot)) {
+      if (antigravityLimitsRead(method) === 'none') return
+      if (await this.handleBusyAntigravityUsage(slot, force, probePlan)) return
+    }
+
+    const signIn = account.ownHome
+      ? this.isolatedAntigravityUsageSignIn(slot, method)
+      : await this.defaultAntigravityUsageSignIn(slot, method, force)
+    if (signIn === 'skip') return
+    const report = await this.readAntigravityCliUsage(slot, account, version, force)
+    if (report) await this.applyAntigravityCliUsage(slot, report, probePlan, signIn === 'probed')
+  }
+
+  private antigravityUsageVersion(slot: Slot, ownHome: string | null): string | null {
     const detection = slot.h.detection
     const version =
       slot.init?.version ??
@@ -7056,57 +7075,79 @@ export class AgentManager {
         }),
       )
     }
-    if (!versionAtLeast(version, ANTIGRAVITY_USAGE_VERSION)) return
+    return version
+  }
 
-    const beforeSync = await this.syncAntigravityIdentity(slot)
-    let method = beforeSync.method
-    if (beforeSync.accountSwitched || slot.agyPlanNeedsRefresh) {
+  private async syncAntigravityUsageIdentity(
+    slot: Slot,
+    phase: 'before' | 'after',
+  ): Promise<{ method: string | null; accountSwitched: boolean }> {
+    const identity = await this.syncAntigravityIdentity(slot)
+    if (identity.accountSwitched || (phase === 'before' && slot.agyPlanNeedsRefresh)) {
       await this.releaseAfterAntigravitySwitch(slot)
     }
-    if (!force && !ownHome && slot.signInAnswered && method === null) return
-    // Isolated probe accounts (added accounts and file-backed default accounts) run `agy usage --json`
-    // in a probe home without `conversations/`, avoiding races with active ACP sessions. Keyring-backed
-    // default accounts prefer in-process ACP `/usage` on agy 1.5.31+ while busy, or defer.
-    if (this.antigravityUsageBusy(slot)) {
-      if (antigravityLimitsRead(method) === 'none') return
-      if ((!force || !probePlan) && this.canReadAntigravityOverAcp(slot)) {
-        const liveLimits = await slot.runtime!.connection.readLiveLimits!([...slot.limits.values()])
-        if (liveLimits && liveLimits.length > 0) {
-          this.applyVendorUsage(slot, { limits: liveLimits, balances: [] }, Date.now())
-          return
-        }
-      }
-      if (!force) {
-        this.deferAntigravityLimits(slot)
-        return
-      }
-    }
-    let signInProbed = false
-    if (ownHome) {
-      if (antigravityLimitsRead(method) === 'none') return
-      if (!slot.agyTokenPresent) {
-        this.authRequired(slot.id)
-        throw new HostError('auth_required', t('agent.antigravitySignedOut', { agent: slot.name }))
-      }
-    } else {
-      if ((method === null && !slot.signInAnswered) || slot.signIn === 'required') {
-        method = await this.askAntigravitySignIn(slot)
-        signInProbed = true
-      }
-      const read = antigravityLimitsRead(method)
-      if (read === 'none') return
-      if (read === 'unknown') {
-        throw new HostError('agent_error', t('agent.antigravityNoPlan', { agent: slot.name }))
-      }
-    }
+    return identity
+  }
 
+  private skipAntigravityUsage(slot: Slot, ownHome: string | null, force: boolean): boolean {
+    return (
+      this.stopped || (!force && !ownHome && slot.signInAnswered && slot.answeredSignIn === null)
+    )
+  }
+
+  private async handleBusyAntigravityUsage(
+    slot: Slot,
+    force = false,
+    probePlan = false,
+  ): Promise<boolean> {
+    if ((!force || !probePlan) && this.canReadAntigravityOverAcp(slot)) {
+      const limits = await slot.runtime!.connection.readLiveLimits!([...slot.limits.values()])
+      if (limits?.length) {
+        this.applyVendorUsage(slot, { limits, balances: [] }, Date.now())
+        return true
+      }
+    }
+    if (force) return false
+    this.deferAntigravityLimits(slot)
+    return true
+  }
+
+  private isolatedAntigravityUsageSignIn(slot: Slot, method: string | null): 'known' | 'skip' {
+    if (antigravityLimitsRead(method) === 'none') return 'skip'
+    if (slot.agyTokenPresent) return 'known'
+    this.authRequired(slot.id)
+    throw new HostError('auth_required', t('agent.antigravitySignedOut', { agent: slot.name }))
+  }
+
+  private async defaultAntigravityUsageSignIn(
+    slot: Slot,
+    method: string | null,
+    force: boolean,
+  ): Promise<'known' | 'probed' | 'skip'> {
+    const probe = (method === null && !slot.signInAnswered) || slot.signIn === 'required'
+    if (probe) {
+      method = await this.askAntigravitySignIn(slot)
+      if (this.skipAntigravityUsage(slot, null, force)) return 'skip'
+    }
+    const read = antigravityLimitsRead(method)
+    if (read === 'none') return 'skip'
+    if (read === 'unknown') {
+      throw new HostError('agent_error', t('agent.antigravityNoPlan', { agent: slot.name }))
+    }
+    return probe ? 'probed' : 'known'
+  }
+
+  private antigravityUsageCommand(
+    slot: Slot,
+    ownHome: string | null,
+  ): { program: string; args: string[]; env: Env } {
     const command = this.display(slot)
     const program = this.binaryProgram(slot)
     const args: string[] = []
     for (let i = 0; i < command.args.length; i++) {
       const arg = command.args[i]!
       if (arg === 'acp') continue
-      if (arg === '--gemini-dir' || arg === '--gemini_dir' || arg === '--app-data-dir') {
+      if (['--gemini-dir', '--gemini_dir', '--app-data-dir'].includes(arg)) {
         i++
         continue
       }
@@ -7114,77 +7155,98 @@ export class AgentManager {
     }
     const baseEnv = { ...this.startEnv(slot), ...command.env }
     const env = ownHome ? withHome(baseEnv, ownHome, this.deps.platform) : baseEnv
+    return { program, args, env }
+  }
+
+  private async antigravityUsageTokenHome(
+    slot: Slot,
+    ownHome: string | null,
+    home: string,
+  ): Promise<string | null> {
+    if (ownHome || !this.antigravityUsesIsolatedProbe(slot)) return ownHome
+    const token = await readAgyTokenSummary(antigravityTokenFile(home, this.deps.platform))
+    if (token.usable) return home
+    slot.agyUsesFileStorage = false
+    return null
+  }
+
+  private async readAntigravityCliUsage(
+    slot: Slot,
+    { ownHome, home }: { ownHome: string | null; home: string },
+    version: string | null,
+    force: boolean,
+  ): Promise<{ usage: VendorUsage; now: number } | null> {
+    const command = this.antigravityUsageCommand(slot, ownHome)
     await mkdir(this.deps.reportsDir, { recursive: true })
-    let isolatedTokenHome: string | null = ownHome
-    if (!ownHome && this.antigravityUsesIsolatedProbe(slot)) {
-      const tokenSummary = await readAgyTokenSummary(antigravityTokenFile(home, this.deps.platform))
-      if (tokenSummary.usable) {
-        isolatedTokenHome = home
-      } else {
-        slot.agyUsesFileStorage = false
-      }
-    }
+    const isolatedTokenHome = await this.antigravityUsageTokenHome(slot, ownHome, home)
     // Re-check busy status right before spawning `agy usage --json` (including if a default-account
     // file token became unavailable above and fell back to the shared home).
+    if (this.skipAntigravityUsage(slot, ownHome, force)) return null
     if (!force && this.antigravityUsageBusy(slot)) {
-      if (this.canReadAntigravityOverAcp(slot)) {
-        const liveLimits = await slot.runtime!.connection.readLiveLimits!([...slot.limits.values()])
-        if (liveLimits && liveLimits.length > 0) {
-          this.applyVendorUsage(slot, { limits: liveLimits, balances: [] }, Date.now())
-          return
-        }
-      }
-      this.deferAntigravityLimits(slot)
-      return
+      await this.handleBusyAntigravityUsage(slot)
+      return null
     }
     const now = Date.now()
-    let usage: VendorUsage
     try {
-      usage = await readAntigravityUsage(
+      const usage = await readAntigravityUsage(
         {
           name: slot.name,
-          program,
-          args,
-          env,
+          ...command,
           cwd: this.deps.reportsDir,
           platform: this.deps.platform,
           timeoutMs: 30_000,
           version,
           isolatedTokenHome,
-          ...(this.deps.runProgram ? { run: this.deps.runProgram } : {}),
+          run: (options) => {
+            if (this.stopped) throw QUIT_REASON
+            return (this.deps.runProgram ?? runProgram)(options)
+          },
         },
         now,
       )
+      return { usage, now }
     } catch (error) {
+      if (error === QUIT_REASON) return null
       throw await this.antigravityLimitsError(slot, error, { force, ownHome })
     }
+  }
+
+  private async applyAntigravityCliUsage(
+    slot: Slot,
+    report: { usage: VendorUsage; now: number },
+    probePlan: boolean,
+    signInProbed: boolean,
+  ): Promise<void> {
     // `agy -p "/usage"` authenticates with the active keyring/file token and writes the observed
     // email into a fresh CLI log; sync identity before merging limits so an external account switch
     // clears stale limits and plan labels immediately.
-    const afterSync = await this.syncAntigravityIdentity(slot)
-    if (afterSync.accountSwitched) {
-      await this.releaseAfterAntigravitySwitch(slot)
-    }
+    const { accountSwitched } = await this.syncAntigravityUsageIdentity(slot, 'after')
     // 拿到最新配额后先立即推送给前端，避免被后续的套餐探测或空闲进程重启阻塞展示。
-    this.applyVendorUsage(slot, usage, now)
+    this.applyVendorUsage(slot, report.usage, report.now)
     const shouldProbePlan =
-      afterSync.accountSwitched ||
+      accountSwitched ||
       (slot.agyPlanNeedsRefresh && !slot.account?.label) ||
       (probePlan && !signInProbed)
     if (shouldProbePlan) {
-      const epochBeforeProbe = slot.agyStateEpoch
-      await this.probeAntigravityPlan(slot, {
-        restartIdle: probePlan && !afterSync.accountSwitched,
-      })
-      // 若同邮箱套餐升级导致 setAccount 清空了旧配额，立即把刚才读出的新配额还原回去。
-      if (
-        usage.limits.length > 0 &&
-        slot.signIn !== 'required' &&
-        !throughGateway(slot) &&
-        (slot.agyStateEpoch !== epochBeforeProbe || slot.limits.size === 0)
-      ) {
-        this.applyVendorUsage(slot, usage, now)
-      }
+      await this.probeAntigravityPlanWithUsage(slot, report, probePlan && !accountSwitched)
+    }
+  }
+
+  private async probeAntigravityPlanWithUsage(
+    slot: Slot,
+    { usage, now }: { usage: VendorUsage; now: number },
+    restartIdle: boolean,
+  ): Promise<void> {
+    const epochBeforeProbe = slot.agyStateEpoch
+    await this.probeAntigravityPlan(slot, { restartIdle })
+    // 若同邮箱套餐升级导致 setAccount 清空了旧配额，立即把刚才读出的新配额还原回去。
+    if (
+      usage.limits.length > 0 &&
+      slot.signIn !== 'required' &&
+      !throughGateway(slot) &&
+      (slot.agyStateEpoch !== epochBeforeProbe || slot.limits.size === 0)
+    ) {
+      this.applyVendorUsage(slot, usage, now)
     }
   }
 
